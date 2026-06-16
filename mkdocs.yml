@@ -19,6 +19,7 @@ nav:
     - FileManager: FILEMANAGER.md
     - Counterparties API: COUNTERPARTIES_API.md
     - Tickets API: TICKETS_API.md
+    - Toledo – Confirmação de Pesagem: toledo-weighing-confirmation.md
     - Schema (fluxos): database/SQLServer.Schema.md
     - Functional ACK: FUNCTIONAL_ACK.md
   - APIs e Endpoints:
@@ -26,12 +27,15 @@ nav:
     - Products API: PRODUCTS_API.md
     - Counterparties API: COUNTERPARTIES_API.md
     - Tickets API: TICKETS_API.md
+    - Toledo – Confirmação de Pesagem: toledo-weighing-confirmation.md
   - Modelos e Payloads:
     - FileManager: FILEMANAGER.md
     - Products API: PRODUCTS_API.md
     - Functional ACK: FUNCTIONAL_ACK.md
+    - Toledo – Confirmação de Pesagem: toledo-weighing-confirmation.md
   - Integrações:
     - Functional ACK (Chronos): FUNCTIONAL_ACK.md
+    - Toledo (Pesagem): toledo-weighing-confirmation.md
   - Observações Técnicas:
     - GitHub Pages: GITHUB_PAGES_SETUP.md
     - Configuração da ApiGateway: INFRA-HANDOFF.md
