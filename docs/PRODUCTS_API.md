@@ -1,12 +1,16 @@
-## Products API (Commodity)
+# Products API (Commodity)
 
-**Base route**: `api/v1/products`  
-**Auth**: JWT + policies `MasterDataWrite` (write) / `MasterDataRead` (read)
+**Base route**: `api/v1/products`
+**Auth**: JWT + policies `MasterDataWrite` (escrita) / `MasterDataRead` (leitura). Ver [AUTH.md](AUTH.md).
+
+**Persistência**: `TB_PRODUCTS` (unique `MasterDataID`), `TB_PRODUCT_PACKAGINGS` e `TB_PRODUCT_TARGET_APPLICATIONS`. Em atualização, embalagens e aplicações-alvo são apagadas e reinseridas (REPLACE ALL). Ver [database/SQLServer.Schema.md](database/SQLServer.Schema.md).
+
+**Functional ACK**: após gravar (ou ao falhar na validação ou com exceção), a API envia um ACK ao Chronos com `Source = Product` e status `201` (novo), `200` (atualizado), `400` (validação) ou `500` (erro). Ver [FUNCTIONAL_ACK.md](FUNCTIONAL_ACK.md).
 
 ### POST `api/v1/products`
 
 - **Descrição**: cria ou atualiza um produto (idempotência por `commodity.commodityData.masterDataID`).
-- **Body**: JSON exatamente no formato do arquivo de exemplo `Exemplo_Commodity.Json` (root `commodity`).
+- **Body**: JSON no formato do exemplo `json-data/Commodity.Json` (root `commodity`).
 - **Respostas**:
   - **200 OK**: `ProductResponse` (produto persistido).
   - **400 BadRequest**: `ProblemDetails` com erros de validação.

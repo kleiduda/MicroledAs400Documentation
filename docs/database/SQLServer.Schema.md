@@ -1,417 +1,468 @@
 # Documentação Técnica - Schema SQL Server
 
-## 1. Visão Geral
+## 1. Visão geral
 
-Este documento descreve o schema do banco de dados SQL Server utilizado pelo serviço **Microled.As400.Api**. O banco de dados é responsável por:
+Schema do banco **REDEXV2** (SQL Server) usado pela **Microled.As400.Api**. O banco guarda:
 
-- **Persistência de Contrapartes**: Armazenamento de dados de clientes, fornecedores e transportadoras recebidos via API REST
-- **Interface de Tickets**: Controle de processamento de tickets de remessa (ShipmentTicket) recebidos do sistema Microled
-- **Outboxes para Comunicação Assíncrona**: Implementação do padrão Outbox para garantir entrega eventual de mensagens (Functional ACK e Ticket Return) para sistemas externos
-- **Auditoria e Rastreabilidade**: Armazenamento de payloads JSON completos para auditoria, debug e reprocessamento
+- **Cadastros recebidos do Chronos**: contrapartes e produtos.
+- **Tickets de remessa** (ShipmentTicket) enviados ao Chronos, com versionamento.
+- **Integração Toledo Guardian**: logs das chamadas SOAP, confirmações de pesagem, leituras OCR, pesagens e erros de operação.
+- **Arquivos** gravados pelo FileManager.
+- **Auditoria**: payloads JSON completos e log dos Functional ACKs.
 
-### Observações Importantes
+### Observações
 
-- **Sem Migrations**: O projeto não utiliza Entity Framework migrations. As tabelas são criadas/alteradas através de scripts SQL idempotentes localizados em `/scripts/sqlserver/`
-- **Scripts Idempotentes**: Todos os scripts verificam a existência de objetos antes de criar/alterar, permitindo execução múltipla sem erros
-- **Banco de Dados**: Os scripts assumem o banco `REDEXV2` (ajustar conforme necessário)
+- **Sem migrations.** As tabelas são criadas por scripts SQL idempotentes em `scripts/` e `scripts/sqlserver/` no repositório da aplicação. Todos verificam a existência do objeto antes de criar ou alterar.
+- **Objetos que já existiam no REDEXV2** e não têm script no repositório: `TB_UPLOADS`, `TB_ETAPA_PROCESSO`, `TB_TIPO_PROCESSO`, `TB_REGISTRO`, a sequence `dbo.Seq_TB_uploads`, o trigger `TR_NUMTICKET_TOLEDO` e as functions `FN_INTEGRA_TICKET_*`, `FN_TOLEDO_*`.
+- Acesso via Dapper, uma conexão por chamada (`Persistence:SqlServer:ConnectionString`).
+
+### Mapa de tabelas
+
+| Área | Tabela | Script | Situação |
+|------|--------|--------|----------|
+| Contrapartes | `TB_COUNTERPARTIES` | `CreateCounterpartyTables.sql` | Em uso |
+| | `TB_COUNTERPARTY_ADDRESSES` | `CreateCounterpartyTables.sql` | Em uso |
+| | `TB_COUNTERPARTY_FISCAL_REFERENCES` | `CreateCounterpartyTables.sql` | Em uso |
+| Produtos | `TB_PRODUCTS` | `008`, `012` | Em uso |
+| | `TB_PRODUCT_PACKAGINGS` | `008` | Em uso |
+| | `TB_PRODUCT_TARGET_APPLICATIONS` | `008` | Em uso |
+| Functional ACK | `TB_FUNCTIONAL_ACK_LOG` | `009`, `010` | Em uso |
+| | `TB_FUNCTIONAL_ACK_OUTBOX` | `002` | Legado (worker desligado) |
+| Tickets | `TB_TICKET` | `015` | Em uso |
+| | `TB_TICKET_VERSION` | `015`, `016`, `017` | Em uso |
+| | `TB_TICKET_INTERFACE` | `003`, `006`, `007`, `012`, `014` | Legado (não é mais gravada) |
+| | `TB_TICKET_RETURN_OUTBOX` | `005` | Legado (não é mais gravada) |
+| Arquivos | `TB_FILES` | `011` | Em uso |
+| Toledo | `TB_TOLEDO_TICKET_LOG` | `018`, `020` | Em uso |
+| | `TB_TOLEDO_VEICULO_LOG` | `022` | Em uso |
+| | `TB_TOLEDO_PESAGEM_CONFIRMACAO` | `019` | Em uso |
+| | `TB_TOLEDO_OCR` | `019`, `023` | Em uso |
+| | `TB_TOLEDO_PESAGEM` | `019`, `023`, `026` | Em uso |
+| | `TB_TOLEDO_ERROS_EXPORTA_TICKET` | `021`, `024`, `025` | Em uso |
+| Toledo (pré-existente) | `TB_UPLOADS` | — | Em uso (imagens OCR) |
 
 ---
 
 ## 2. Convenções
 
-### 2.1 Padrão de Nomenclatura
+### 2.1 Nomenclatura
 
-- **Tabelas**: Prefixo `TB_` seguido do nome em UPPER_CASE (ex: `TB_COUNTERPARTIES`)
-- **Chaves Primárias**: Sempre `Id` do tipo `BIGINT IDENTITY(1,1)`
-- **Chaves Estrangeiras**: Sufixo `Fk` (ex: `CounterpartyIdFk`)
-- **Campos de Data/Hora**: Tipo `DATETIME2` com valores em UTC usando `SYSUTCDATETIME()` ou `GETUTCDATE()`
-- **Campos JSON**: Tipo `NVARCHAR(MAX)` para armazenar payloads JSON completos
+- Tabelas com prefixo `TB_` em UPPER_CASE.
+- Tabelas da API (contrapartes, produtos, tickets, ACK, arquivos, logs Toledo): PK `Id BIGINT IDENTITY(1,1)` (exceto `TB_FILES`, `UNIQUEIDENTIFIER`), colunas em PascalCase, FKs com sufixo `Fk` ou `Id`.
+- Tabelas Toledo no padrão do REDEXV2 (`TB_TOLEDO_PESAGEM_CONFIRMACAO`, `_OCR`, `_PESAGEM`, `_ERROS_EXPORTA_TICKET`): PK `AUTONUM`, colunas em UPPER_CASE.
+- Datas em `DATETIME2` UTC (`SYSUTCDATETIME()`), exceto as tabelas Toledo no padrão REDEXV2, que usam `DATETIME` (ver observações em cada uma).
+- JSON em `NVARCHAR(MAX)`.
 
-### 2.2 Chaves Primárias e Estrangeiras
+### 2.2 Integridade
 
-- Todas as tabelas possuem chave primária `Id BIGINT IDENTITY(1,1)`
-- Foreign keys utilizam `ON DELETE CASCADE` para garantir integridade referencial
-- Índices são criados automaticamente nas foreign keys para otimizar joins
+- FKs com `ON DELETE CASCADE` nas tabelas filhas.
+- Unique keys garantem a idempotência (ver 2.3).
 
-### 2.3 Campos de Auditoria
+### 2.3 Idempotência
 
-- **CreatedAt**: `DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME()` - Data/hora de criação em UTC
-- **UpdatedAt**: `DATETIME2 NULL` - Data/hora da última atualização em UTC (atualizado manualmente)
-- **RawPayloadJson / RawPayload**: `NVARCHAR(MAX) NULL` - JSON completo do payload recebido/enviado para auditoria, rastreabilidade e possibilidade de reprocessamento
+| Tabela | Chave |
+|--------|-------|
+| `TB_COUNTERPARTIES` | `BusinessDocId` |
+| `TB_PRODUCTS` | `MasterDataID` |
+| `TB_TICKET` | `(OriginalBusinessDocId, PhaseCode)` |
+| `TB_TICKET_VERSION` | `(TicketId, NumeroTentativa)`: cada envio é uma nova versão |
+| `TB_TOLEDO_ERROS_EXPORTA_TICKET` | `TICKET_CODIGO` + `GUID_ERRO` (verificado no código e por `UK_ERROR_EXPORTA_TICKET`) |
+| Demais tabelas Toledo | Nenhuma: cada chamada grava novas linhas |
 
-### 2.4 Estratégia de Idempotência
+### 2.4 Auditoria
 
-- **TB_COUNTERPARTIES**: Unique key em `BusinessDocId` - garante que o mesmo documento não seja duplicado
-- **TB_TICKET_INTERFACE**: Unique key composta `(BusinessEntity, BusinessDocId, PhaseCode)` - garante idempotência por fase do ticket
-- **Outboxes**: Verificação de duplicidade feita no código antes de inserir (ex: `ExistsSentAsync` em `TicketReturnOutboxRepository`)
-
-### 2.5 Máquinas de Estados
-
-As tabelas de outbox e interface de tickets utilizam campos de status para controlar o fluxo de processamento:
-
-- **Status**: `VARCHAR(20)` - Estado atual do registro
-- **AttemptCount**: `INT NOT NULL DEFAULT(0)` - Contador de tentativas de processamento
-- **LastError**: `NVARCHAR(2000) NULL` - Última mensagem de erro (truncada se necessário)
-- **LastAttemptAt**: `DATETIME2 NULL` - Data/hora da última tentativa (usado para backoff exponencial)
+- `RawPayload` / `RawPayloadJson` / `PayloadJson` / `CallbackPayloadJson`: JSON completo recebido ou enviado.
+- `XmlEnviado` / `RetornoToledo`: envelope SOAP enviado e retorno do Guardian serializado.
+- `LastError` / `ErrorMessage` / `*LastError`: até 2000 caracteres.
 
 ---
 
-## 3. Tabelas
+## 3. Contrapartes
 
 ### 3.1 TB_COUNTERPARTIES
 
-**Finalidade**: Tabela principal para armazenar dados de contrapartes (clientes, fornecedores, transportadoras) recebidos via endpoint `/api/counterparties`.
+Contraparte principal (cliente, fornecedor, transportadora) recebida em `POST /api/counterparties`.
 
-**Relacionamentos**:
-- **PK**: `Id` (BIGINT IDENTITY)
-- **FK**: Nenhuma (tabela raiz)
-- **Filhas**: `TB_COUNTERPARTY_ADDRESSES`, `TB_COUNTERPARTY_FISCAL_REFERENCES` (via `CounterpartyIdFk`)
+Índices: `PK_TB_COUNTERPARTIES`, `UQ_TB_COUNTERPARTIES_BusinessDocId` (unique), `IX_TB_COUNTERPARTIES_CounterpartyId`, `IX_TB_COUNTERPARTIES_EntityType`.
 
-**Índices e Constraints**:
-- `PK_TB_COUNTERPARTIES` (CLUSTERED) - Chave primária
-- `UQ_TB_COUNTERPARTIES_BusinessDocId` (UNIQUE NONCLUSTERED) - Garante idempotência por BusinessDocId
-- `IX_TB_COUNTERPARTIES_CounterpartyId` (NONCLUSTERED) - Busca por ID da contraparte
-- `IX_TB_COUNTERPARTIES_EntityType` (NONCLUSTERED) - Busca por tipo de entidade
-
-**Uso no Sistema**:
-- **Endpoint**: `POST /api/counterparties` - Grava/atualiza contraparte (via `SqlServerCounterpartyRepository.SaveAsync`)
-- **Endpoint**: `GET /api/counterparties` - Consulta contraparte por `(businessEntity, businessDocID)` (via `SqlServerCounterpartyRepository.GetAsync`)
-- **Endpoint**: `GET /api/counterparties?businessEntity=XXX` - Lista contrapartes paginadas (via `SqlServerCounterpartyRepository.ListByBusinessEntityAsync`)
-
-| Campo | Tipo | Nullable | Default | Chave/Índice | Descrição / Uso |
-|------|------|----------|---------|--------------|-----------------|
-| Id | BIGINT | NOT NULL | IDENTITY(1,1) | PK (CLUSTERED) | Chave primária auto-incrementada |
-| BusinessDocId | VARCHAR(100) | NOT NULL | - | UNIQUE INDEX | Identificador único do documento de negócio; usado como chave de idempotência e correlationId no endpoint |
-| BusinessAppId | VARCHAR(20) | NULL | - | - | Código da aplicação de negócio (ex: "CRN") |
-| BusinessEntity | VARCHAR(20) | NULL | - | - | Código da entidade de negócio (ex: "TCK") |
-| OriginalBusinessDocId | VARCHAR(100) | NULL | - | - | ID original do documento antes de transformação |
-| CounterpartyId | VARCHAR(50) | NULL | - | INDEX | ID interno da contraparte no sistema de origem |
-| EntityType | VARCHAR(10) | NULL | - | INDEX | Tipo de entidade: "1"=Cliente, "2"=Fornecedor, "5"=Transportadora |
-| Name | VARCHAR(200) | NULL | - | - | Nome da contraparte |
-| LocalName | VARCHAR(200) | NULL | - | - | Nome local/regionalizado |
-| SearchName | VARCHAR(200) | NULL | - | - | Nome para busca/pesquisa |
-| ReferenceCode | VARCHAR(50) | NULL | - | - | Código de referência interno |
-| IsDeleted | BIT | NOT NULL | 0 | - | Flag de exclusão lógica |
-| Source | VARCHAR(20) | NULL | - | - | Origem do cadastro |
-| Status | VARCHAR(30) | NOT NULL | 'Received' | - | Status do registro (ex: "Received", "Processed", "Error") |
-| CreatedAt | DATETIME2 | NOT NULL | SYSUTCDATETIME() | - | Data/hora de criação em UTC |
-| UpdatedAt | DATETIME2 | NULL | - | - | Data/hora da última atualização em UTC |
-| RawPayload | NVARCHAR(MAX) | NULL | - | - | JSON completo do payload recebido; usado para auditoria, debug e reprocessamento |
-
----
+| Campo | Tipo | Null | Default | Descrição |
+|------|------|------|---------|-----------|
+| Id | BIGINT | NOT NULL | IDENTITY | PK |
+| BusinessDocId | VARCHAR(100) | NOT NULL | | Chave de idempotência e `correlationId` |
+| BusinessAppId | VARCHAR(20) | NULL | | Aplicação de origem (ex.: `ASB`) |
+| BusinessEntity | VARCHAR(20) | NULL | | Entidade de negócio (ex.: `PRC`) |
+| OriginalBusinessDocId | VARCHAR(100) | NULL | | Id original do documento |
+| CounterpartyId | VARCHAR(50) | NULL | | Id da contraparte na origem |
+| EntityType | VARCHAR(10) | NULL | | Tipo recebido (`1` cliente, `2` fornecedor, `5` transportadora) |
+| Name / LocalName / SearchName | VARCHAR(200) | NULL | | Nomes |
+| ReferenceCode | VARCHAR(50) | NULL | | Código de referência |
+| IsDeleted | BIT | NOT NULL | 0 | Exclusão lógica |
+| Source | VARCHAR(20) | NULL | | Origem do cadastro |
+| Status | VARCHAR(30) | NOT NULL | `Received` | Status do registro |
+| CreatedAt | DATETIME2 | NOT NULL | SYSUTCDATETIME() | |
+| UpdatedAt | DATETIME2 | NULL | | |
+| RawPayload | NVARCHAR(MAX) | NULL | | Request completo |
 
 ### 3.2 TB_COUNTERPARTY_ADDRESSES
 
-**Finalidade**: Armazena endereços associados a uma contraparte. Permite múltiplos endereços por contraparte (principal, entrega, faturamento, etc.).
+Endereços da contraparte. Gravados com REPLACE ALL (apaga e reinsere). FK `CounterpartyIdFk` → `TB_COUNTERPARTIES.Id` (cascade), índice `IX_TB_COUNTERPARTY_ADDRESSES_CounterpartyIdFk`.
 
-**Relacionamentos**:
-- **PK**: `Id` (BIGINT IDENTITY)
-- **FK**: `CounterpartyIdFk` → `TB_COUNTERPARTIES.Id` (ON DELETE CASCADE)
-
-**Índices e Constraints**:
-- `PK_TB_COUNTERPARTY_ADDRESSES` (CLUSTERED) - Chave primária
-- `FK_TB_COUNTERPARTY_ADDRESSES_Counterparty` (FOREIGN KEY) - Relacionamento com contraparte
-- `IX_TB_COUNTERPARTY_ADDRESSES_CounterpartyIdFk` (NONCLUSTERED) - Otimização de joins
-
-**Uso no Sistema**:
-- Gravado junto com a contraparte via `SqlServerCounterpartyRepository.SaveAsync` (estratégia REPLACE ALL: deleta todos e reinsere)
-- Consultado junto com a contraparte via `SqlServerCounterpartyRepository.GetAsync`
-
-| Campo | Tipo | Nullable | Default | Chave/Índice | Descrição / Uso |
-|------|------|----------|---------|--------------|-----------------|
-| Id | BIGINT | NOT NULL | IDENTITY(1,1) | PK (CLUSTERED) | Chave primária auto-incrementada |
-| CounterpartyIdFk | BIGINT | NOT NULL | - | FK, INDEX | Foreign key para TB_COUNTERPARTIES.Id; ON DELETE CASCADE |
-| AddressTypeCode | VARCHAR(10) | NULL | - | - | Código do tipo de endereço (ex: "1") |
-| AddressTypeName | VARCHAR(50) | NULL | - | - | Nome do tipo de endereço (ex: "PRINCIPAL", "ENTREGA") |
-| Phone | VARCHAR(30) | NULL | - | - | Telefone do endereço |
-| Fax | VARCHAR(30) | NULL | - | - | Fax do endereço |
-| AddrLine1 | VARCHAR(200) | NULL | - | - | Linha 1 do endereço (logradouro) |
-| AddrLine2 | VARCHAR(200) | NULL | - | - | Linha 2 do endereço (complemento) |
-| CityCode | VARCHAR(30) | NULL | - | - | Código da cidade (ex: código IBGE) |
-| ZipCode | VARCHAR(20) | NULL | - | - | CEP |
-| State | VARCHAR(10) | NULL | - | - | Estado/UF |
-| District | VARCHAR(100) | NULL | - | - | Bairro/distrito |
-| IsMainAddress | BIT | NOT NULL | 0 | - | Flag indicando se é o endereço principal |
-| IsDeleted | BIT | NOT NULL | 0 | - | Flag de exclusão lógica |
-| CreatedAt | DATETIME2 | NOT NULL | SYSUTCDATETIME() | - | Data/hora de criação em UTC |
-
----
+| Campo | Tipo | Null | Descrição |
+|------|------|------|-----------|
+| Id | BIGINT | NOT NULL | PK |
+| CounterpartyIdFk | BIGINT | NOT NULL | FK |
+| AddressTypeCode / AddressTypeName | VARCHAR(10) / VARCHAR(50) | NULL | Tipo (ex.: `1` / `PRINCIPAL`) |
+| Phone / Fax | VARCHAR(30) | NULL | |
+| AddrLine1 / AddrLine2 | VARCHAR(200) | NULL | Logradouro e complemento |
+| CityCode | VARCHAR(30) | NULL | Código IBGE da cidade |
+| ZipCode | VARCHAR(20) | NULL | CEP |
+| State | VARCHAR(10) | NULL | UF |
+| District | VARCHAR(100) | NULL | Bairro |
+| IsMainAddress / IsDeleted | BIT | NOT NULL | Default 0 |
+| CreatedAt | DATETIME2 | NOT NULL | |
 
 ### 3.3 TB_COUNTERPARTY_FISCAL_REFERENCES
 
-**Finalidade**: Armazena referências fiscais da contraparte (CNPJ/CPF, Inscrição Estadual, etc.). Permite múltiplas referências fiscais por contraparte.
+Referências fiscais (CNPJ/CPF, IE). REPLACE ALL. FK `CounterpartyIdFk` (cascade); índices na FK e em `FiscalNumber`.
 
-**Relacionamentos**:
-- **PK**: `Id` (BIGINT IDENTITY)
-- **FK**: `CounterpartyIdFk` → `TB_COUNTERPARTIES.Id` (ON DELETE CASCADE)
-
-**Índices e Constraints**:
-- `PK_TB_COUNTERPARTY_FISCAL_REFERENCES` (CLUSTERED) - Chave primária
-- `FK_TB_COUNTERPARTY_FISCAL_REFERENCES_Counterparty` (FOREIGN KEY) - Relacionamento com contraparte
-- `IX_TB_COUNTERPARTY_FISCAL_REFERENCES_CounterpartyIdFk` (NONCLUSTERED) - Otimização de joins
-- `IX_TB_COUNTERPARTY_FISCAL_REFERENCES_FiscalNumber` (NONCLUSTERED) - Busca por CNPJ/CPF/IE
-
-**Uso no Sistema**:
-- Gravado junto com a contraparte via `SqlServerCounterpartyRepository.SaveAsync` (estratégia REPLACE ALL: deleta todos e reinsere)
-- Consultado junto com a contraparte via `SqlServerCounterpartyRepository.GetAsync`
-
-| Campo | Tipo | Nullable | Default | Chave/Índice | Descrição / Uso |
-|------|------|----------|---------|--------------|-----------------|
-| Id | BIGINT | NOT NULL | IDENTITY(1,1) | PK (CLUSTERED) | Chave primária auto-incrementada |
-| CounterpartyIdFk | BIGINT | NOT NULL | - | FK, INDEX | Foreign key para TB_COUNTERPARTIES.Id; ON DELETE CASCADE |
-| FiscalReferenceTypeCode | VARCHAR(10) | NULL | - | - | Código do tipo de referência fiscal (ex: "BR1", "BR3") |
-| FiscalReferenceTypeName | VARCHAR(50) | NULL | - | - | Nome do tipo (ex: "CNPJ/CPF", "IE") |
-| FiscalNumber | VARCHAR(30) | NULL | - | INDEX | Número fiscal (CNPJ, CPF, IE, etc.) |
-| CreatedAt | DATETIME2 | NOT NULL | SYSUTCDATETIME() | - | Data/hora de criação em UTC |
+| Campo | Tipo | Null | Descrição |
+|------|------|------|-----------|
+| Id | BIGINT | NOT NULL | PK |
+| CounterpartyIdFk | BIGINT | NOT NULL | FK |
+| FiscalReferenceTypeCode | VARCHAR(10) | NULL | `BR1`, `BR3`... |
+| FiscalReferenceTypeName | VARCHAR(50) | NULL | `CNPJ/CPF`, `IE`... |
+| FiscalNumber | VARCHAR(30) | NULL | Número |
+| CreatedAt | DATETIME2 | NOT NULL | |
 
 ---
 
-### 3.4 TB_TICKET_INTERFACE
+## 4. Produtos
 
-**Finalidade**: Tabela de interface para controle de processamento de tickets de remessa (ShipmentTicket) recebidos do sistema Microled. Suporta fases 15 e 6 do fluxo de processamento.
+### 4.1 TB_PRODUCTS
 
-**Relacionamentos**:
-- **PK**: `Id` (BIGINT IDENTITY)
-- **FK**: Nenhuma (tabela independente)
+Produto (commodity) recebido em `POST /api/v1/products`. Unique `UQ_TB_PRODUCTS_MasterDataID`.
 
-**Índices e Constraints**:
-- `PK_TB_TICKET_INTERFACE` (CLUSTERED) - Chave primária
-- `UQ_TB_TICKET_INTERFACE_BusinessEntity_BusinessDocId_PhaseCode` (UNIQUE NONCLUSTERED) - Garante idempotência por (BusinessEntity, BusinessDocId, PhaseCode)
-- `IX_TB_TICKET_INTERFACE_Status_CreatedAt` (NONCLUSTERED) - Busca de tickets aguardando processamento
-- `IX_TB_TICKET_INTERFACE_ReturnStatus_ReturnLastAttemptAt` (NONCLUSTERED) - Busca de retornos pendentes
-- `IX_TB_TICKET_INTERFACE_GatewaySendStatus_GatewaySendLastAttemptAt` (NONCLUSTERED) - Busca de envios ao gateway pendentes
-- `IX_TB_TICKET_INTERFACE_CallbackStatus_CallbackReceivedAt` (NONCLUSTERED) - Busca de callbacks
+| Campo | Tipo | Null | Default | Descrição |
+|------|------|------|---------|-----------|
+| Id | BIGINT | NOT NULL | IDENTITY | PK |
+| MasterDataID | VARCHAR(50) | NOT NULL | | Chave de idempotência |
+| ReferenceCode | VARCHAR(50) | NOT NULL | | NCM |
+| ShortName | VARCHAR(200) | NOT NULL | | |
+| Name | VARCHAR(500) | NOT NULL | | |
+| Platform / SplitValuation | VARCHAR(100) | NULL | | |
+| IsDeleted | BIT | NOT NULL | 0 | |
+| ProductGroupProductId | VARCHAR(50) | NOT NULL | | Grupo do produto |
+| ProductGroupReferenceCode / ProductGroupMasterDataID | VARCHAR(50) | NULL | | |
+| BusinessDocID / OriginalBusinessDocID | VARCHAR(100) | NOT NULL | | |
+| BusinessAppID / BusinessEntity | VARCHAR(50) | NOT NULL | | |
+| UserID | VARCHAR(100) | NULL | | |
+| FunctionalAckIsRequired | VARCHAR(20) | NOT NULL | `TRUE` | Alterado de BIT para texto no script `012` |
+| CreatedAt | DATETIME2 | NOT NULL | SYSUTCDATETIME() | |
+| UpdatedAt | DATETIME2 | NULL | | |
 
-**Uso no Sistema**:
-- **Endpoint**: `POST /api/tickets` - Recebe ticket e grava via `SqlServerTicketRepository.UpsertAsync`
-- **Worker**: `TicketProcessingWorker` - Processa tickets com status "Awaiting" via `SqlServerTicketRepository.DequeueAwaitingAsync`
-- **Worker**: Atualiza status para "Processing", "Processed" ou "Error" conforme resultado do processamento
-- **Worker**: `TicketReturnOutboxWorker` - Atualiza campos de retorno (`ReturnStatus`, `ReturnAttemptCount`, etc.)
-- **Worker**: Workers de gateway atualizam campos `GatewaySendStatus`, `CallbackStatus`, etc.
+### 4.2 TB_PRODUCT_PACKAGINGS
 
-**Máquina de Estados - Status Principal**:
-- `Awaiting` - Ticket aguardando processamento
-- `Processing` - Ticket em processamento
-- `Processed` - Ticket processado com sucesso
-- `Error` - Erro no processamento (pode ser retentado se `AttemptCount < MaxAttempts`)
+Embalagens do produto. FK `ProductId` → `TB_PRODUCTS.Id` (cascade). Unique `(ProductId, Code, WeightUnitCode)`. REPLACE ALL na atualização.
 
-**Máquina de Estados - ReturnStatus**:
-- `Pending` - Retorno pendente de envio
-- `Sending` - Retorno sendo enviado
-- `Sent` - Retorno enviado com sucesso
-- `Error` - Erro no envio do retorno
+| Campo | Tipo | Null |
+|------|------|------|
+| Id | BIGINT | NOT NULL |
+| ProductId | BIGINT | NOT NULL |
+| Code | VARCHAR(20) | NOT NULL |
+| Name | VARCHAR(200) | NOT NULL |
+| ShortName | VARCHAR(50) | NOT NULL |
+| Weight / UnitConversionFactor | VARCHAR(30) | NOT NULL |
+| WeightUnitCode | VARCHAR(20) | NOT NULL |
+| CreatedAt / UpdatedAt | DATETIME2 | NOT NULL / NULL |
 
-**Máquina de Estados - GatewaySendStatus**:
-- `Pending` - Envio ao gateway pendente
-- `Sending` - Enviando ao gateway
-- `Sent` - Enviado ao gateway com sucesso
-- `Error` - Erro no envio ao gateway
+### 4.3 TB_PRODUCT_TARGET_APPLICATIONS
 
-**Máquina de Estados - CallbackStatus**:
-- `Pending` - Callback pendente de recebimento
-- `Received` - Callback recebido
-- `Success` - Callback processado com sucesso
-- `Error` - Erro no processamento do callback
+Aplicações-alvo do produto (`targetApplications`). FK `ProductId` (cascade). Unique `(ProductId, ApplicationCode)`.
 
-| Campo | Tipo | Nullable | Default | Chave/Índice | Descrição / Uso |
-|------|------|----------|---------|--------------|-----------------|
-| Id | BIGINT | NOT NULL | IDENTITY(1,1) | PK (CLUSTERED) | Chave primária auto-incrementada |
-| BusinessEntity | VARCHAR(100) | NOT NULL | - | UNIQUE (composta) | Código da entidade de negócio (ex: "TCK") |
-| BusinessDocId | VARCHAR(100) | NOT NULL | - | UNIQUE (composta) | Identificador único do documento de negócio |
-| CompanyCode | VARCHAR(20) | NOT NULL | - | - | Código da empresa |
-| BranchCode | VARCHAR(20) | NOT NULL | - | - | Código da filial |
-| DestinationCode | VARCHAR(20) | NOT NULL | - | - | Código do destino |
-| PhaseCode | INT | NOT NULL | - | UNIQUE (composta) | Código da fase: 15 (dados básicos) ou 6 (dados + pesos) |
-| ShipmentEvent | VARCHAR(20) | NOT NULL | - | - | Evento da remessa (ex: "RCD", "DLV") |
-| FunctionalAckIsRequired | BIT | NOT NULL | - | - | Flag indicando se Functional ACK é obrigatório |
-| TargetApplicationCode | VARCHAR(20) | NOT NULL | - | - | Código da aplicação destino (ex: "ASB") |
-| Status | VARCHAR(20) | NOT NULL | 'Awaiting' | INDEX | Status principal: Awaiting, Processing, Processed, Error |
-| AttemptCount | INT | NOT NULL | 0 | - | Contador de tentativas de processamento |
-| RawPayloadJson | NVARCHAR(MAX) | NOT NULL | - | - | JSON completo do ticket recebido; usado para auditoria e reprocessamento |
-| LastError | NVARCHAR(2000) | NULL | - | - | Última mensagem de erro (truncada se > 2000 caracteres) |
-| CreatedAt | DATETIME2 | NOT NULL | SYSUTCDATETIME() | - | Data/hora de criação em UTC |
-| UpdatedAt | DATETIME2 | NOT NULL | SYSUTCDATETIME() | - | Data/hora da última atualização em UTC |
-| ReturnStatus | VARCHAR(20) | NOT NULL | 'Pending' | INDEX | Status do retorno: Pending, Sending, Sent, Error |
-| ReturnAttemptCount | INT | NOT NULL | 0 | - | Contador de tentativas de envio do retorno |
-| ReturnLastError | NVARCHAR(2000) | NULL | - | - | Última mensagem de erro no envio do retorno |
-| ReturnSentAt | DATETIME2 | NULL | - | - | Data/hora em que o retorno foi enviado com sucesso |
-| ReturnLastAttemptAt | DATETIME2 | NULL | - | INDEX | Data/hora da última tentativa de envio do retorno |
-| GatewaySendStatus | VARCHAR(20) | NOT NULL | 'Pending' | INDEX | Status do envio ao gateway: Pending, Sending, Sent, Error |
-| GatewaySendAttemptCount | INT | NOT NULL | 0 | - | Contador de tentativas de envio ao gateway |
-| GatewaySendLastError | NVARCHAR(2000) | NULL | - | - | Última mensagem de erro no envio ao gateway |
-| GatewaySendLastAttemptAt | DATETIME2 | NULL | - | INDEX | Data/hora da última tentativa de envio ao gateway |
-| GatewaySendSentAt | DATETIME2 | NULL | - | - | Data/hora em que o ticket foi enviado ao gateway com sucesso |
-| CallbackStatus | VARCHAR(20) | NOT NULL | 'Pending' | INDEX | Status do callback: Pending, Received, Success, Error |
-| CallbackReceivedAt | DATETIME2 | NULL | - | INDEX | Data/hora em que o callback foi recebido |
-| CallbackPayloadJson | NVARCHAR(MAX) | NULL | - | - | JSON completo do callback recebido |
-| CallbackMessage | NVARCHAR(2000) | NULL | - | - | Mensagem do callback (ex: mensagem de erro) |
-| CallbackCode | VARCHAR(50) | NULL | - | - | Código do callback (ex: código de erro) |
+| Campo | Tipo | Null |
+|------|------|------|
+| Id | BIGINT | NOT NULL |
+| ProductId | BIGINT | NOT NULL |
+| ApplicationCode | VARCHAR(50) | NOT NULL |
+| CreatedAt / UpdatedAt | DATETIME2 | NOT NULL / NULL |
 
 ---
 
-### 3.5 TB_FUNCTIONAL_ACK_OUTBOX
+## 5. Functional ACK
 
-**Finalidade**: Tabela de outbox para envio assíncrono de Functional ACK (v3) para o gateway externo. Implementa padrão Outbox para garantir entrega eventual.
+### 5.1 TB_FUNCTIONAL_ACK_LOG
 
-**Relacionamentos**:
-- **PK**: `Id` (BIGINT IDENTITY)
-- **FK**: Nenhuma (tabela independente)
+Uma linha por ACK enviado ao Chronos (produtos e contrapartes). Ver [FUNCTIONAL_ACK.md](../FUNCTIONAL_ACK.md).
 
-**Índices e Constraints**:
-- `PK_TB_FUNCTIONAL_ACK_OUTBOX` (CLUSTERED) - Chave primária
-- `IX_TB_FUNCTIONAL_ACK_OUTBOX_Status_CreatedAt` (NONCLUSTERED) - Busca de mensagens pendentes para envio
-- `IX_TB_FUNCTIONAL_ACK_OUTBOX_BusinessDocId` (NONCLUSTERED) - Busca por correlation key
+Índices: `IX_TB_FUNCTIONAL_ACK_LOG_BusinessDocID`, `IX_TB_FUNCTIONAL_ACK_LOG_Status (Status, CreatedAt)`, `IX_TB_FUNCTIONAL_ACK_LOG_Source_Operation (Source, Operation, CreatedAt DESC)`.
 
-**Uso no Sistema**:
-- **Endpoint**: `POST /api/functional-ack` - Enfileira Functional ACK via `FunctionalAckOutboxRepository.EnqueueAsync`
-- **Worker**: `FunctionalAckOutboxWorker` - Processa mensagens pendentes via `FunctionalAckOutboxRepository.DequeuePendingAsync`
-- **Worker**: Atualiza status para "Sent" ou "Error" conforme resultado do envio
+| Campo | Tipo | Null | Default | Descrição |
+|------|------|------|---------|-----------|
+| Id | BIGINT | NOT NULL | IDENTITY | PK |
+| BusinessEntity | VARCHAR(50) | NOT NULL | | |
+| BusinessDocID | VARCHAR(100) | NOT NULL | | Documento confirmado |
+| Source | VARCHAR(50) | NOT NULL | `Unknown` | `Product`, `Counterparty` |
+| Operation | VARCHAR(20) | NOT NULL | `UNKNOWN` | `CREATE`, `UPDATE` |
+| StatusCode | VARCHAR(10) | NOT NULL | `200` | Status enviado no ACK |
+| AckUrl | VARCHAR(500) | NOT NULL | | URL chamada |
+| PayloadJson | NVARCHAR(MAX) | NULL | | Payload enviado |
+| Status | VARCHAR(20) | NOT NULL | `Pending` | `Pending`, `Sent`, `Failed` |
+| HttpStatusCode | INT | NULL | | Resposta HTTP |
+| ErrorMessage | NVARCHAR(2000) | NULL | | |
+| CreatedAt / UpdatedAt | DATETIME2 | NOT NULL | SYSUTCDATETIME() | |
 
-**Máquina de Estados**:
-- `Pending` - Mensagem aguardando envio
-- `Sending` - Mensagem sendo enviada
-- `Sent` - Mensagem enviada com sucesso
-- `Error` - Erro no envio (pode ser retentado se `AttemptCount < MaxAttempts`)
+### 5.2 TB_FUNCTIONAL_ACK_OUTBOX (legado)
 
-| Campo | Tipo | Nullable | Default | Chave/Índice | Descrição / Uso |
-|------|------|----------|---------|--------------|-----------------|
-| Id | BIGINT | NOT NULL | IDENTITY(1,1) | PK (CLUSTERED) | Chave primária auto-incrementada |
-| BusinessDocId | VARCHAR(100) | NOT NULL | - | INDEX | Identificador do documento de negócio; usado como correlation key |
-| PayloadJson | NVARCHAR(MAX) | NOT NULL | - | - | JSON completo do Functional ACK a ser enviado |
-| TargetUrl | VARCHAR(500) | NOT NULL | - | - | URL de destino para envio do Functional ACK |
-| Status | VARCHAR(20) | NOT NULL | 'Pending' | INDEX | Status: Pending, Sending, Sent, Error |
-| AttemptCount | INT | NOT NULL | 0 | - | Contador de tentativas de envio |
-| CreatedAt | DATETIME2 | NOT NULL | SYSUTCDATETIME() | INDEX | Data/hora de criação em UTC (usado para ordenação de processamento) |
-| LastAttemptAt | DATETIME2 | NULL | - | - | Data/hora da última tentativa de envio (usado para backoff exponencial) |
-| SentAt | DATETIME2 | NULL | - | - | Data/hora em que a mensagem foi enviada com sucesso |
-| LastError | NVARCHAR(2000) | NULL | - | - | Última mensagem de erro (truncada se > 2000 caracteres) |
+Outbox de um desenho anterior de envio por fila. O `FunctionalAckOutboxWorker` está desligado e nenhum fluxo grava nela. Só é lida por `GET /api/functional-ack/outbox`.
+
+Colunas: `Id`, `BusinessDocId`, `PayloadJson`, `TargetUrl`, `Status` (`Pending`/`Sending`/`Sent`/`Error`), `AttemptCount`, `CreatedAt`, `LastAttemptAt`, `SentAt`, `LastError`.
 
 ---
 
-### 3.6 TB_TICKET_RETURN_OUTBOX
+## 6. Tickets (ShipmentTicket)
 
-**Finalidade**: Tabela de outbox para envio assíncrono de retorno de processamento de tickets (TicketResult/ReturnTicket) para o gateway externo. Implementa padrão Outbox para garantir entrega eventual.
+Ver [TICKETS_API.md](../TICKETS_API.md) para o fluxo.
 
-**Relacionamentos**:
-- **PK**: `Id` (BIGINT IDENTITY)
-- **FK**: Nenhuma (tabela independente)
+### 6.1 TB_TICKET
 
-**Índices e Constraints**:
-- `PK_TB_TICKET_RETURN_OUTBOX` (CLUSTERED) - Chave primária
-- `IX_TB_TICKET_RETURN_OUTBOX_Status_CreatedAt` (NONCLUSTERED) - Busca de mensagens pendentes para envio
-- `IX_TB_TICKET_RETURN_OUTBOX_TicketKey` (NONCLUSTERED) - Busca por chave do ticket (BusinessEntity, BusinessDocId, PhaseCode)
+Raiz do ticket: uma linha por `(OriginalBusinessDocId, PhaseCode)`.
 
-**Uso no Sistema**:
-- **Worker**: `TicketProcessingWorker` - Enfileira retorno após processamento bem-sucedido via `TicketReturnOutboxRepository.EnqueueAsync`
-- **Worker**: `TicketReturnOutboxWorker` - Processa mensagens pendentes via `TicketReturnOutboxRepository.DequeuePendingAsync`
-- **Worker**: Atualiza status para "Sent" ou "Error" conforme resultado do envio
-- **Verificação de Duplicidade**: `TicketReturnOutboxRepository.ExistsSentAsync` verifica se já existe retorno enviado para o mesmo ticket antes de enfileirar
+Índices: `UQ_TB_TICKET_OriginalBusinessDocId_PhaseCode` (unique), `IX_TB_TICKET_StatusAtual`.
 
-**Máquina de Estados**:
-- `Pending` - Mensagem aguardando envio
-- `Sending` - Mensagem sendo enviada
-- `Sent` - Mensagem enviada com sucesso
-- `Error` - Erro no envio (pode ser retentado se `AttemptCount < MaxAttempts`)
+| Campo | Tipo | Null | Default | Descrição |
+|------|------|------|---------|-----------|
+| Id | BIGINT | NOT NULL | IDENTITY | PK |
+| OriginalBusinessDocId | VARCHAR(100) | NOT NULL | | Id composto empresa-filial-depósito-ticket |
+| BusinessEntity | VARCHAR(50) | NOT NULL | `TCK` | |
+| CompanyCode / BranchCode / DestinationCode | VARCHAR(20) | NOT NULL | | |
+| PhaseCode | INT | NOT NULL | | `15` entrada, `6` saída |
+| ShipmentEvent | VARCHAR(20) | NOT NULL | | |
+| FunctionalAckIsRequired | VARCHAR(20) | NOT NULL | `FALSE` | |
+| TargetApplicationCode | VARCHAR(20) | NOT NULL | `AS400` | Primeiro `targetApplication.code` do request |
+| StatusAtual | VARCHAR(20) | NOT NULL | `Pending` | `Pending`, `Sent`, `Error`, `Success` |
+| CreatedAt / UpdatedAt | DATETIME2 | NOT NULL | SYSUTCDATETIME() | |
 
-| Campo | Tipo | Nullable | Default | Chave/Índice | Descrição / Uso |
-|------|------|----------|---------|--------------|-----------------|
-| Id | BIGINT | NOT NULL | IDENTITY(1,1) | PK (CLUSTERED) | Chave primária auto-incrementada |
-| BusinessEntity | VARCHAR(100) | NOT NULL | - | INDEX (composta) | Código da entidade de negócio do ticket |
-| BusinessDocId | VARCHAR(100) | NOT NULL | - | INDEX (composta) | Identificador do documento de negócio do ticket |
-| PhaseCode | INT | NOT NULL | - | INDEX (composta) | Código da fase do ticket (15 ou 6) |
-| PayloadJson | NVARCHAR(MAX) | NOT NULL | - | - | JSON completo do retorno (TicketResult/ReturnTicket) a ser enviado |
-| TargetUrl | VARCHAR(500) | NOT NULL | - | - | URL de destino para envio do retorno |
-| Status | VARCHAR(20) | NOT NULL | 'Pending' | INDEX | Status: Pending, Sending, Sent, Error |
-| AttemptCount | INT | NOT NULL | 0 | - | Contador de tentativas de envio |
-| CreatedAt | DATETIME2 | NOT NULL | SYSUTCDATETIME() | INDEX | Data/hora de criação em UTC (usado para ordenação de processamento) |
-| LastAttemptAt | DATETIME2 | NULL | - | - | Data/hora da última tentativa de envio (usado para backoff exponencial) |
-| SentAt | DATETIME2 | NULL | - | - | Data/hora em que a mensagem foi enviada com sucesso |
-| LastError | NVARCHAR(2000) | NULL | - | - | Última mensagem de erro (truncada se > 2000 caracteres) |
+### 6.2 TB_TICKET_VERSION
 
----
+Uma linha por envio do ticket ao gateway. FK `TicketId` → `TB_TICKET.Id` (cascade).
 
-## 4. Fluxos e Tabelas Envolvidas
+Índices: `UQ_TB_TICKET_VERSION_TicketId_NumeroTentativa` (unique), `IX_TB_TICKET_VERSION_TicketId_NumeroTentativa (TicketId, NumeroTentativa DESC)`, `IX_TB_TICKET_VERSION_Status`, `IX_TB_TICKET_VERSION_GatewaySendStatus`.
 
-### 4.1 Fluxo de Contrapartes
+| Campo | Tipo | Null | Default | Descrição |
+|------|------|------|---------|-----------|
+| Id | BIGINT | NOT NULL | IDENTITY | PK |
+| TicketId | BIGINT | NOT NULL | | FK |
+| BusinessDocId | VARCHAR(100) | NOT NULL | | Id enviado ao gateway (era INT antes do script `016`) |
+| NumeroTentativa | INT | NOT NULL | 1 | Sequencial por ticket |
+| RawPayloadJson | NVARCHAR(MAX) | NOT NULL | | JSON exato enviado ao gateway |
+| Status | VARCHAR(20) | NOT NULL | `Awaiting` | Não é atualizado pelo código atual |
+| AttemptCount / LastError | INT / NVARCHAR(2000) | | 0 | Sem uso atual |
+| GatewaySendStatus | VARCHAR(20) | NOT NULL | `Pending` | `Pending`, `Sent`, `Error` |
+| GatewaySendAttemptCount | INT | NOT NULL | 0 | |
+| GatewaySendLastError | NVARCHAR(2000) | NULL | | |
+| GatewaySendLastAttemptAt / GatewaySendSentAt | DATETIME2 | NULL | | |
+| CallbackStatus | VARCHAR(20) | NOT NULL | `Pending` | `Pending`, `Success`, `Error` |
+| CallbackReceivedAt | DATETIME2 | NULL | | |
+| CallbackPayloadJson | NVARCHAR(MAX) | NULL | | Functional ACK recebido |
+| CallbackMessage | NVARCHAR(2000) | NULL | | `returnMessageText` |
+| CallbackCode | VARCHAR(50) | NULL | | `returnMessageCode` |
+| ReturnStatus, ReturnAttemptCount, ReturnLastError, ReturnSentAt, ReturnLastAttemptAt | | | `Pending` / 0 | Sem uso atual |
+| CreatedAt / UpdatedAt | DATETIME2 | NOT NULL | SYSUTCDATETIME() | |
 
-Para o fluxo completo de contrapartes (cadastro, consulta e listagem), ver **[COUNTERPARTIES_API.md](../COUNTERPARTIES_API.md)**.
+### 6.3 TB_TICKET_INTERFACE (legado)
 
----
+Tabela do desenho anterior (uma linha por `(BusinessEntity, BusinessDocId, PhaseCode)`, processada por worker). **A API não grava mais nela.** Mantida no banco com o histórico.
 
-### 4.2 Fluxo de Tickets
+Estado final do schema: colunas de status principal (`Status`, `AttemptCount`, `LastError`), de retorno (`Return*`), de envio ao gateway (`GatewaySend*`) e de callback (`Callback*`), mais `RawPayloadJson`, `FunctionalAckIsRequired VARCHAR(20)` (script `012`) e `OriginalBusinessDocId VARCHAR(100) NOT NULL` (script `014`). O unique atual é `UQ_TB_TICKET_INTERFACE_BusinessEntity_OriginalBusinessDocId_BusinessDocId_PhaseCode`.
 
-Para o fluxo completo de tickets (recepção, processamento, retorno e gateway/callback), ver **[TICKETS_API.md](../TICKETS_API.md)**.
+### 6.4 TB_TICKET_RETURN_OUTBOX (legado)
 
----
-
-### 4.3 Envio de Functional ACK
-
-**Fluxo**: `POST /api/functional-ack` → `FunctionalAckService` → `FunctionalAckOutboxRepository` → `FunctionalAckOutboxWorker` (background service)
-
-**Tabelas Envolvidas**:
-1. **TB_FUNCTIONAL_ACK_OUTBOX**: 
-   - `EnqueueAsync`: Grava mensagem com status `Pending`
-   - `DequeuePendingAsync`: Worker busca mensagens pendentes
-   - Atualiza status para `Sent` ou `Error` conforme resultado do envio HTTP
+Outbox de retorno de ticket do desenho anterior. Sem uso. Colunas: `Id`, `BusinessEntity`, `BusinessDocId`, `PhaseCode`, `PayloadJson`, `TargetUrl`, `Status`, `AttemptCount`, `CreatedAt`, `LastAttemptAt`, `SentAt`, `LastError`.
 
 ---
 
----
+## 7. Arquivos
 
-## 5. Exemplos de Queries Úteis
+### 7.1 TB_FILES
 
-Consultas de contrapartes (por BusinessDocId, listagem paginada, com endereços e referências fiscais): ver **[COUNTERPARTIES_API.md](../COUNTERPARTIES_API.md#queries-úteis)**.
+Metadados dos arquivos gravados pelo FileManager (API e imagens OCR da Toledo). Ver [FILEMANAGER.md](../FILEMANAGER.md).
 
-Consultas específicas de tickets: ver **[TICKETS_API.md](../TICKETS_API.md#queries-úteis)**.
+Índices: `IX_TB_FILES_StoredPath`, `IX_TB_FILES_CreatedAt (DESC)`.
 
-### 5.1 Consultar Outbox de Functional ACK Pendente
-
-```sql
-SELECT 
-    Id,
-    BusinessDocId,
-    Status,
-    AttemptCount,
-    LastError,
-    CreatedAt,
-    LastAttemptAt
-FROM TB_FUNCTIONAL_ACK_OUTBOX
-WHERE Status IN ('Pending', 'Error')
-  AND AttemptCount < 5
-ORDER BY CreatedAt ASC;
-```
+| Campo | Tipo | Null | Default | Descrição |
+|------|------|------|---------|-----------|
+| Id | UNIQUEIDENTIFIER | NOT NULL | | PK |
+| FileName | NVARCHAR(500) | NOT NULL | | |
+| FileType | VARCHAR(20) | NOT NULL | | `XML`, `PDF`, `JPEG`, `CSV` |
+| RelativePath | NVARCHAR(1000) | NOT NULL | | Pasta relativa (ex.: `UPLOADS/TOLEDO_OCR/TCK_0000095`) |
+| StoredPath | NVARCHAR(2000) | NOT NULL | | Caminho físico completo |
+| SizeInBytes | BIGINT | NOT NULL | | |
+| Sha256 | VARCHAR(64) | NULL | | |
+| CreatedAt | DATETIME2 | NOT NULL | SYSUTCDATETIME() | |
+| CreatedBy | NVARCHAR(200) | NULL | | |
+| IsDeleted | BIT | NOT NULL | 0 | |
 
 ---
 
-## 6. Observações Finais
+## 8. Toledo Guardian
 
-### 6.1 Performance
+Ver [toledo-integration.md](../toledo-integration.md) e [toledo-weighing-confirmation-fluxo-interno.md](../toledo-weighing-confirmation-fluxo-interno.md) para a origem de cada coluna.
 
-- Todos os índices foram criados para otimizar as queries mais comuns (busca por status, foreign keys, unique keys)
-- Índices compostos são utilizados para queries que filtram por múltiplas colunas
-- Índices filtrados (WHERE) são utilizados quando apropriado (ex: `WHERE CounterpartyId IS NOT NULL`)
+### 8.1 TB_TOLEDO_TICKET_LOG
 
-### 6.2 Integridade Referencial
+Log das chamadas SOAP de ticket. Índices: `IdRegistro`, `(Status, CreatedAt)`, `(TipoRequisicao, CreatedAt DESC)`.
 
-- Foreign keys utilizam `ON DELETE CASCADE` para garantir que dados relacionados sejam removidos automaticamente
-- Unique constraints garantem idempotência e evitam duplicatas
+| Campo | Tipo | Null | Default | Descrição |
+|------|------|------|---------|-----------|
+| Id | BIGINT | NOT NULL | IDENTITY | PK |
+| IdRegistro | INT | NOT NULL | | Id do registro de origem; em `ExportaTicketParametro` é o `AUTONUM` de `TB_TOLEDO_PESAGEM_CONFIRMACAO` |
+| TipoRequisicao | VARCHAR(50) | NOT NULL | `Unknown` | `CadastraTicketGuardian`, `TrocaFluxoTicket`, `ExportaTicketParametro` |
+| XmlEnviado | NVARCHAR(MAX) | NULL | | Envelope SOAP |
+| Status | VARCHAR(30) | NOT NULL | `Pending` | `Pending`, `Sent`, `Failed` (cadastro/troca); `Success`, `Error`, `Exception` (exportação) |
+| RetornoToledo | NVARCHAR(MAX) | NULL | | Retorno serializado em JSON |
+| ErrorCode | VARCHAR(50) | NULL | | |
+| ErrorMessage | NVARCHAR(2000) | NULL | | |
+| CreatedAt / UpdatedAt | DATETIME2 | NOT NULL | SYSUTCDATETIME() | |
 
-### 6.3 Auditoria
+Trigger `TR_NUMTICKET_TOLEDO` (fora do repositório): quando `TipoRequisicao = 'CadastraTicketGuardian'`, grava `TB_REGISTRO.TICKET_TOLEDO`.
 
-- Campos `RawPayloadJson` / `RawPayload` armazenam JSON completo para auditoria e reprocessamento
-- Campos `CreatedAt` e `UpdatedAt` permitem rastreabilidade temporal
-- Campos `LastError` armazenam mensagens de erro para diagnóstico
+### 8.2 TB_TOLEDO_VEICULO_LOG
 
-### 6.4 Resiliência
+Log das chamadas SOAP de veículo. Índice `(PlacaVeiculo, CreatedAt DESC)`.
 
-- Padrão Outbox garante entrega eventual de mensagens mesmo em caso de falhas
-- Contadores de tentativas (`AttemptCount`) e backoff exponencial (`LastAttemptAt`) permitem retry automático
-- Status de erro permitem identificação e correção manual quando necessário
+| Campo | Tipo | Null | Default | Descrição |
+|------|------|------|---------|-----------|
+| Id | BIGINT | NOT NULL | IDENTITY | PK |
+| PlacaVeiculo | VARCHAR(8) | NOT NULL | | |
+| PlacaCarreta | VARCHAR(8) | NULL | | |
+| Codigo | VARCHAR(20) | NULL | | Código do veículo no Guardian |
+| Acao | CHAR(1) | NULL | | `C` cadastro, `A` alteração (nulo na consulta) |
+| TipoRequisicao | VARCHAR(50) | NOT NULL | `Unknown` | `CadastraVeiculoGuardian`, `AlteraVeiculoGuardian`, `ConsultaVeiculoGuardian` |
+| XmlEnviado / RetornoToledo | NVARCHAR(MAX) | NULL | | |
+| Status | VARCHAR(30) | NOT NULL | `Pending` | `Pending`, `Sent`, `Failed` |
+| ErrorCode / ErrorMessage | VARCHAR(50) / NVARCHAR(2000) | NULL | | |
+| CreatedAt / UpdatedAt | DATETIME2 | NOT NULL | SYSUTCDATETIME() | |
+
+### 8.3 TB_TOLEDO_PESAGEM_CONFIRMACAO
+
+Payload recebido em `POST /api/toledo/weighing-confirmation`. Uma linha por chamada.
+
+| Campo | Tipo | Null | Descrição |
+|------|------|------|-----------|
+| AUTONUM | BIGINT IDENTITY | NOT NULL | PK |
+| PLATE | VARCHAR(20) | NULL | Placa normalizada |
+| WEIGHT | DECIMAL(18,3) | NULL | Peso recebido |
+| TICKET | VARCHAR(50) | NULL | Código do ticket recebido |
+| DATA_RECEBIMENTO | DATETIME | NULL | UTC |
+
+### 8.4 TB_TOLEDO_OCR
+
+Uma linha por leitura OCR **da operação atual** do ticket.
+
+| Campo | Tipo | Null | Descrição |
+|------|------|------|-----------|
+| AUTONUM | BIGINT IDENTITY | NOT NULL | PK |
+| TICKETID / SEQUENCIAL | BIGINT | NULL | `Sequencial` do ticket no Guardian (mesmo valor nas duas) |
+| DATA | DATETIME | NULL | Data da leitura |
+| PONTODECONTROLE | VARCHAR(20) | NULL | Ponto de controle da operação (ex.: `B2`) |
+| PLACAOCR | VARCHAR(20) | NULL | Placa lida; em leitura de contêiner, o número do contêiner. Era VARBINARY antes do script `023` |
+| PLACACONVERGENTE | BIT | NULL | Placa OCR igual à placa recebida |
+| CODIGOOPERACAO | VARCHAR(20) | NULL | `2` pesagem inicial, `3` pesagem final |
+| TIPODAPLACA | INT | NULL | `303712` carreta, `303713` cavalo, `306772` contêiner, `312818` reboque |
+| SEQUENCIALOPERACAOTICKET | INT | NULL | Sequencial da operação |
+
+### 8.5 TB_TOLEDO_PESAGEM
+
+Uma linha por confirmação de pesagem processada.
+
+| Campo | Tipo | Null | Descrição |
+|------|------|------|-----------|
+| AUTONUM | BIGINT IDENTITY | NOT NULL | PK |
+| TICKETID / SEQUENCIAL | BIGINT | NULL | `Sequencial` do ticket |
+| DATA | DATETIME | NULL | Data da pesagem |
+| PONTODECONTROLE | VARCHAR(20) | NULL | Último ponto que não é pré-cadastro |
+| PLACAOCR | VARCHAR(20) | NULL | **Placa recebida da Toledo** |
+| PLACACONVERGENTE | BIT | NULL | `PlacaCarreta` igual à placa recebida |
+| CODIGOOPERACAO | VARCHAR(20) | NULL | Código da operação |
+| TIPODAPLACA | INT | NULL | Fixo `303713` |
+| SEQUENCIALOPERACAOTICKET | INT | NULL | Sequencial da operação atual |
+| PESO | DECIMAL(18,3) | NULL | Peso da operação no Guardian; sem peso no XML, o peso recebido (script `026`) |
+
+### 8.6 TB_TOLEDO_ERROS_EXPORTA_TICKET
+
+Erros de operação (`ErrosOperacoesTicket`) retornados pelo Guardian. Usados na liberação de ticket OCR NOK. Índice `(TICKETID, TICKET_CODIGO)`; sem duplicidade por `TICKET_CODIGO` + `GUID_ERRO`.
+
+| Campo | Tipo | Null | Descrição |
+|------|------|------|-----------|
+| AUTONUM | BIGINT IDENTITY | NOT NULL | PK |
+| TICKETID | BIGINT | NULL | `Sequencial` do ticket |
+| TICKET_CODIGO | VARCHAR(50) | NULL | Código do ticket |
+| TIPO_ERRO | INT | NULL | |
+| CODIGO_ERRO | VARCHAR(50) | NULL | `CodigoErroOperacao` |
+| GUID_ERRO | VARCHAR(50) | NULL | GUID do erro no Guardian |
+| OBSERVACAO | NVARCHAR(1000) | NULL | |
+| MOTIVO | INT | NULL | `MotivoErroOperacao` |
+| CODIGOOPERACAO | VARCHAR(20) | NULL | Operação onde o erro ocorreu (script `024`) |
+| PLACAOCR | VARCHAR(20) | NULL | Placa OCR da operação (script `025`) |
+| DATA_GRAVACAO | DATETIME | NULL | UTC |
+
+### 8.7 TB_UPLOADS (pré-existente)
+
+Tabela do REDEXV2, sem script no repositório. A confirmação de pesagem grava uma linha por imagem OCR:
+
+| Coluna | Valor gravado |
+|--------|---------------|
+| `AUTONUM_UPLOAD` | `NEXT VALUE FOR dbo.Seq_TB_uploads` |
+| `AUTONUM_REFERENCIA` | `Sequencial` do ticket (= `TB_REGISTRO.TICKET_TOLEDO`) |
+| `AUTONUM_TIPO_PROCESSO` | `50` entrada (GATE_ENT) / `51` saída (GATE_SAI) |
+| `AUTONUM_ETAPA_PROCESSO` | Etapa por tipo de placa (`TB_ETAPA_PROCESSO`) |
+| `ARQUIVO`, `EXTENSAO`, `DIRETORIO`, `JSON_RETORNO` | Arquivo e retorno do FileManager |
+| `DATA_UPLOAD` | `GETDATE()` (hora local) |
+
+A view `VW_TOLEDO_FOTOS_OCR` liga essas fotos ao registro por `TB_UPLOADS.AUTONUM_REFERENCIA = TB_REGISTRO.TICKET_TOLEDO`.
 
 ---
 
-**Última Atualização**: Janeiro 2025  
-**Versão do Schema**: 1.0
+## 9. Functions do REDEXV2 usadas pela API
+
+| Function | Parâmetros | Usada em |
+|----------|------------|----------|
+| `FN_INTEGRA_TICKET_AS400` | `@IdRegistro, @Function, @Origem` | `POST /api/tickets/integra` |
+| `FN_INTEGRA_TICKET_NF_AS400` | `@IdRegistro, @Origem` | `POST /api/tickets/integra` |
+| `FN_INTEGRA_TICKET_PESO_AS400` | `@IdRegistro, @Function, @Origem` | `POST /api/tickets/integra` |
+| `FN_TOLEDO_CadastraTicketGuardian` | `@IdRegistro` | `POST /api/toledo/tickets` |
+| `FN_TOLEDO_CadastraTicketGuardian_cntr` | `@IdRegistro` | `POST /api/toledo/tickets` (contêineres) |
+| `FN_TOLEDO_TROCA_FLUXO` | `@IdRegistro` | `POST /api/toledo/tickets/troca-fluxo` |
+| `FN_TOLEDO_CAD_VEICULO` | `@Placa, @Carreta, @Acao` | `POST/PUT /api/toledo/veiculos` |
+| `FN_TOLEDO_CONSULTA_VEICULO` | `@Placa, @Codigo` | `GET /api/toledo/veiculos` |
+
+---
+
+## 10. Queries úteis
+
+Consultas por fluxo estão nos documentos de cada API:
+
+- Contrapartes: [COUNTERPARTIES_API.md](../COUNTERPARTIES_API.md#queries-úteis)
+- Tickets: [TICKETS_API.md](../TICKETS_API.md#queries-úteis)
+- Functional ACK: [FUNCTIONAL_ACK.md](../FUNCTIONAL_ACK.md#auditoria-tb_functional_ack_log)
+- Toledo: [toledo-integration.md](../toledo-integration.md#9-consultas-úteis) e [toledo-weighing-confirmation-fluxo-interno.md](../toledo-weighing-confirmation-fluxo-interno.md#10-consultas-úteis)
+
+---
+
+## 11. Observações
+
+- **Sem transação entre tabelas** nos fluxos Toledo: cada repositório abre a própria conexão, e o que foi gravado antes de uma falha permanece. Contrapartes e produtos gravam pai e filhas na mesma transação.
+- **Fusos horários misturados**: tabelas da API em UTC (`SYSUTCDATETIME()`); `TB_UPLOADS.DATA_UPLOAD` em hora local; `DATA` de OCR e pesagem com a hora do Guardian.
+- **Tabelas legadas** (`TB_TICKET_INTERFACE`, `TB_TICKET_RETURN_OUTBOX`, `TB_FUNCTIONAL_ACK_OUTBOX`) podem ser arquivadas quando o histórico não for mais necessário.
+
+### Como contribuir
+
+1. Crie ou altere o script em `scripts/sqlserver/` no repositório da aplicação (numeração sequencial, idempotente).
+2. Atualize este documento e o mapa de tabelas da seção 1.
+
+---
+
+**Última atualização**: dezembro de 2026
 
 ---
 

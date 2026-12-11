@@ -1,138 +1,113 @@
 # Counterparties API (Contrapartes)
 
-**Base route**: `api/counterparties`  
-**Auth**: JWT  
-**Contexto**: Persistência de clientes, fornecedores e transportadoras recebidos via API REST. Idempotência por `BusinessDocId`. Todas as operações de cadastro são executadas em uma única transação (commit ou rollback completo).
+**Base route**: `api/counterparties`
+**Auth**: JWT. `POST` exige `MasterDataWrite`; `GET` exige `MasterDataRead`. Ver [AUTH.md](AUTH.md).
+**Contexto**: grava clientes, fornecedores e transportadoras recebidos do Chronos. Idempotência por `BusinessDocId`. A contraparte, os endereços e as referências fiscais são gravados numa única transação. Depois da gravação, a API envia um [Functional ACK](FUNCTIONAL_ACK.md) ao Chronos.
 
-**EntityType**: `"1"` = Cliente, `"2"` = Fornecedor, `"5"` = Transportadora.
+Exemplos de payload reais: `json-data/Clientes_Counterparty.json`, `json-data/Fornecedores_Counterparty.json` e `json-data/Transportadora_Counterparty.json`.
 
 ---
 
 ## Endpoints
 
+| Método | Rota | Policy | Descrição |
+|--------|------|--------|-----------|
+| `POST` | `api/counterparties` | `MasterDataWrite` | Grava ou atualiza uma contraparte |
+| `GET` | `api/counterparties?businessEntity=X&businessDocID=Y` | `MasterDataRead` | Consulta uma contraparte |
+| `GET` | `api/counterparties/list?businessEntity=X&page=1&pageSize=50` | `MasterDataRead` | Lista paginada por `businessEntity` |
+
 ### POST `api/counterparties`
 
-- **Descrição**: grava ou atualiza uma contraparte (idempotência por `BusinessDocId`). Inclui endereços e referências fiscais (estratégia REPLACE ALL: remove os existentes e reinsere os enviados).
-- **Body**: JSON do payload de contraparte (armazenado em `RawPayload` para auditoria).
-- **Fluxo**: `POST /api/counterparties` → `CounterpartyService` → `SqlServerCounterpartyRepository.SaveAsync`
-- **Tabelas**: TB_COUNTERPARTIES (principal), TB_COUNTERPARTY_ADDRESSES, TB_COUNTERPARTY_FISCAL_REFERENCES.
-- **Respostas**: 200 OK (ou conforme contrato) ou 4xx/5xx.
+- **Body**: JSON com root `counterparty` (`functionalDocID`, `functionalAckIsRequired`, `data` com `addressList`, `fiscalReferenceList`, `categoryList`, `crossReferenceList` etc.).
+- **Validação**: `counterparty.functionalDocID.businessDocID` obrigatório → senão `400 { "message": "BusinessDocID is required and cannot be empty" }`.
+- **Fluxo**: `CounterpartyService.ReceiveAsync` → `SqlServerCounterpartyRepository.SaveAsync` (transação) → ACK assíncrono.
+- **Resposta**: **`202 Accepted`** com `{ "correlationId": "<businessDocID>", "status": "received" }`. Erro inesperado: `500`.
+
+Gravação:
+
+1. `TB_COUNTERPARTIES`: `INSERT` se o `BusinessDocId` não existir, `UPDATE` se existir. O request inteiro vai em `RawPayload`.
+2. `TB_COUNTERPARTY_ADDRESSES`: apaga todos os endereços da contraparte e insere os recebidos (REPLACE ALL).
+3. `TB_COUNTERPARTY_FISCAL_REFERENCES`: mesma estratégia REPLACE ALL.
+
+ACK enviado (fire-and-forget, não afeta a resposta HTTP):
+
+| Situação | `Operation` | `status` no ACK |
+|----------|-------------|-----------------|
+| Contraparte nova | `CREATE` | `201` |
+| Contraparte existente | `UPDATE` | `200` |
+| Exceção na gravação | `CREATE`/`UPDATE` | `500` (com tipo e mensagem da exceção) |
+
+### GET `api/counterparties`
+
+Query `businessEntity` e `businessDocID`, ambos obrigatórios (`400` se faltar). Retorna a contraparte com endereços e referências fiscais, ou `404 { "message": "Counterparty not found" }`.
+
+### GET `api/counterparties/list`
+
+| Parâmetro | Regra |
+|-----------|-------|
+| `businessEntity` | Obrigatório |
+| `page` | `>= 1` (padrão 1) |
+| `pageSize` | `1` a `200` (padrão 50) |
+
+Retorna `PagedResultDto<CounterpartyListItemDto>` ordenado por `CreatedAt DESC`.
 
 ---
 
-### GET `api/counterparties?businessEntity=XXX&businessDocID=YYY`
+## EntityType
 
-- **Descrição**: consulta uma contraparte por `(businessEntity, businessDocID)`.
-- **Fluxo**: `CounterpartyQueryService` → `SqlServerCounterpartyRepository.GetAsync`
-- **Tabelas**: TB_COUNTERPARTIES, TB_COUNTERPARTY_ADDRESSES (JOIN), TB_COUNTERPARTY_FISCAL_REFERENCES (JOIN).
-- **Resposta**: contraparte com endereços e referências fiscais.
+O código interpreta `data.entityType` assim:
 
----
+| Valor | Tipo |
+|-------|------|
+| `"1"` | Cliente |
+| `"2"` | Fornecedor |
+| `"5"` | Transportadora |
 
-### GET `api/counterparties?businessEntity=XXX`
-
-- **Descrição**: lista contrapartes paginadas por `BusinessEntity` (ordenado por `CreatedAt DESC`).
-- **Fluxo**: `CounterpartyQueryService` → `SqlServerCounterpartyRepository.ListByBusinessEntityAsync`
-- **Tabelas**: TB_COUNTERPARTIES.
-
----
-
-## Fluxos
-
-### 1. Cadastro de Contraparte
-
-**Fluxo**: `POST /api/counterparties` → `CounterpartyService` → `SqlServerCounterpartyRepository`
-
-**Tabelas envolvidas**:
-1. **TB_COUNTERPARTIES**: Grava/atualiza contraparte principal (idempotência por `BusinessDocId`)
-2. **TB_COUNTERPARTY_ADDRESSES**: Grava endereços (estratégia REPLACE ALL: deleta todos e reinsere)
-3. **TB_COUNTERPARTY_FISCAL_REFERENCES**: Grava referências fiscais (estratégia REPLACE ALL: deleta todos e reinsere)
-
-**Transação**: Todas as operações em uma única transação (commit ou rollback completo).
-
----
-
-### 2. Consulta de Contraparte
-
-**Fluxo**: `GET /api/counterparties?businessEntity=XXX&businessDocID=YYY` → `CounterpartyQueryService` → `SqlServerCounterpartyRepository`
-
-**Tabelas envolvidas**:
-1. **TB_COUNTERPARTIES**: Busca por `(BusinessEntity, BusinessDocId)`
-2. **TB_COUNTERPARTY_ADDRESSES**: Endereços relacionados (JOIN via `CounterpartyIdFk`)
-3. **TB_COUNTERPARTY_FISCAL_REFERENCES**: Referências fiscais relacionadas (JOIN via `CounterpartyIdFk`)
-
----
-
-### 3. Listagem de Contrapartes
-
-**Fluxo**: `GET /api/counterparties?businessEntity=XXX` → `CounterpartyQueryService` → `SqlServerCounterpartyRepository`
-
-**Tabelas envolvidas**:
-1. **TB_COUNTERPARTIES**: Lista paginada por `BusinessEntity` (ORDER BY `CreatedAt DESC`)
-
----
-
-## Tabelas e schema
-
-Definições completas das tabelas **TB_COUNTERPARTIES**, **TB_COUNTERPARTY_ADDRESSES** e **TB_COUNTERPARTY_FISCAL_REFERENCES** (colunas, índices, constraints): [database/SQLServer.Schema.md](database/SQLServer.Schema.md) (seções 3.1, 3.2 e 3.3).
+O valor recebido é gravado como veio em `TB_COUNTERPARTIES.EntityType`. Os payloads de exemplo em `json-data/` trazem códigos como `"FOR"`, que não estão no mapeamento acima (o tipo interno fica nulo, sem erro). Vale confirmar com o Chronos qual padrão é enviado em produção.
 
 ---
 
 ## Queries úteis
 
-### Buscar contraparte por BusinessDocId
+### Contraparte por BusinessDocId
 
 ```sql
-SELECT 
-    c.Id,
-    c.BusinessDocId,
-    c.BusinessEntity,
-    c.Name,
-    c.EntityType,
-    c.Status,
-    c.CreatedAt,
-    c.UpdatedAt
-FROM TB_COUNTERPARTIES c
-WHERE c.BusinessDocId = '01-0107-0257-5200004';
+SELECT Id, BusinessDocId, BusinessEntity, CounterpartyId, Name, EntityType, Status, CreatedAt, UpdatedAt
+FROM TB_COUNTERPARTIES
+WHERE BusinessDocId = 'CP_00000000013506';
 ```
 
-### Listar contrapartes por BusinessEntity (paginado)
+### Listagem paginada
 
 ```sql
--- Total de registros
-SELECT COUNT(1) AS Total
-FROM TB_COUNTERPARTIES
-WHERE BusinessEntity = 'TCK';
+SELECT COUNT(1) AS Total FROM TB_COUNTERPARTIES WHERE BusinessEntity = 'PRC';
 
--- Página de registros (exemplo: página 1, 10 itens por página)
-SELECT
-    BusinessDocId,
-    BusinessAppId,
-    BusinessEntity,
-    Name,
-    EntityType,
-    Status,
-    CreatedAt
+SELECT BusinessDocId, BusinessAppId, BusinessEntity, Name, EntityType, Status, CreatedAt
 FROM TB_COUNTERPARTIES
-WHERE BusinessEntity = 'TCK'
+WHERE BusinessEntity = 'PRC'
 ORDER BY CreatedAt DESC
-OFFSET 0 ROWS FETCH NEXT 10 ROWS ONLY;
+OFFSET 0 ROWS FETCH NEXT 50 ROWS ONLY;
 ```
 
-### Buscar contraparte com endereços e referências fiscais
+### Endereços e referências fiscais
 
 ```sql
--- Contraparte principal
-SELECT * FROM TB_COUNTERPARTIES WHERE BusinessDocId = '01-0107-0257-5200004';
+DECLARE @Id BIGINT = (SELECT Id FROM TB_COUNTERPARTIES WHERE BusinessDocId = 'CP_00000000013506');
 
--- Endereços
-SELECT * FROM TB_COUNTERPARTY_ADDRESSES 
-WHERE CounterpartyIdFk = (SELECT Id FROM TB_COUNTERPARTIES WHERE BusinessDocId = '01-0107-0257-5200004');
-
--- Referências Fiscais
-SELECT * FROM TB_COUNTERPARTY_FISCAL_REFERENCES 
-WHERE CounterpartyIdFk = (SELECT Id FROM TB_COUNTERPARTIES WHERE BusinessDocId = '01-0107-0257-5200004');
+SELECT * FROM TB_COUNTERPARTY_ADDRESSES         WHERE CounterpartyIdFk = @Id;
+SELECT * FROM TB_COUNTERPARTY_FISCAL_REFERENCES WHERE CounterpartyIdFk = @Id;
 ```
+
+### ACKs enviados para a contraparte
+
+```sql
+SELECT Id, Operation, StatusCode, Status, HttpStatusCode, ErrorMessage, CreatedAt
+FROM TB_FUNCTIONAL_ACK_LOG
+WHERE Source = 'Counterparty' AND BusinessDocID = 'CP_00000000013506'
+ORDER BY CreatedAt DESC;
+```
+
+Tabelas: [database/SQLServer.Schema.md](database/SQLServer.Schema.md).
 
 ---
 

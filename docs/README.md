@@ -1,97 +1,67 @@
 # Visão Geral – Microled.As400
 
-Este diretório contém a documentação técnica do projeto **Microled.As400**. Os documentos estão organizados por tema; todo o conteúdo provém dos arquivos Markdown existentes.
-
-**Página inicial da documentação:** [index.md](index.md)
+Documentação técnica do projeto **Microled.As400**. Página inicial: [index.md](index.md).
 
 ---
 
-## Arquitetura
+## Arquitetura da aplicação
 
-Documentação de convenções, schema do banco de dados e arquitetura genérica dos módulos.
+| Projeto | Papel |
+|---------|-------|
+| `Microled.As400.Api` | Controllers, autenticação JWT, policies, health check, Swagger |
+| `Microled.As400.Business` | Serviços e use cases (tickets, cadastros, Toledo, ACK, FileManager) |
+| `Microled.As400.Application` | DTOs, interfaces, validadores, constantes |
+| `Microled.As400.Domain` | Entidades, enums, options |
+| `Microled.As400.Infrastructure` | Repositórios Dapper (SQL Server), clients HTTP/SOAP (Chronos, Toledo, imagem OCR), armazenamento em disco |
+| `Chronos.ApiGateway` | Reverse proxy YARP separado ([INFRA-HANDOFF.md](INFRA-HANDOFF.md)) |
 
-| Documento | Conteúdo |
-|-----------|----------|
-| [database/SQLServer.Schema.md](database/SQLServer.Schema.md) | Visão geral do banco, convenções e padrões, tabelas, relacionamentos e índices |
-| [FUNCTIONAL_ACK.md](FUNCTIONAL_ACK.md) | Arquitetura genérica do Functional Acknowledgement (context, builder, dispatcher) |
+Integrações externas:
 
----
-
-## Fluxos
-
-Fluxos de negócio e processamento descritos na documentação.
-
-| Documento | Conteúdo |
-|-----------|----------|
-| [FILEMANAGER.md](FILEMANAGER.md) | Fluxo de upload (validação, armazenamento, opcional persistência em banco) e fluxo de download (GET por path, fileName, fileType) |
-| [COUNTERPARTIES_API.md](COUNTERPARTIES_API.md) | Fluxo de contrapartes: cadastro (`POST`), consulta e listagem (`GET`); endereços e referências fiscais (REPLACE ALL); queries |
-| [TICKETS_API.md](TICKETS_API.md) | Fluxo de tickets: recepção (`POST /api/tickets`), processamento (worker), retorno (outbox), gateway e callback; máquinas de estado e queries |
-| [toledo-weighing-confirmation.md](toledo-weighing-confirmation.md) | Fluxo de recepção de peso: Toledo envia peso confirmado (`POST /api/toledo/weighing-confirmation`) → Microled processa o ticket |
-| [database/SQLServer.Schema.md](database/SQLServer.Schema.md) | Fluxos e tabelas: referências a contrapartes e tickets (seção 4); envio de Functional ACK; definições de todas as tabelas |
-| [FUNCTIONAL_ACK.md](FUNCTIONAL_ACK.md) | Uso do ACK em qualquer fluxo (Product, Counterparty, Ticket), fluxos atualizados |
+| Sistema | Direção | Documento |
+|---------|---------|-----------|
+| Gateway Chronos — ShipmentTicket | API → Chronos (envio de ticket) | [TICKETS_API.md](TICKETS_API.md) |
+| Gateway Chronos — Functional ACK | API → Chronos (ACK de cadastros) e Chronos → API (callback de ticket) | [FUNCTIONAL_ACK.md](FUNCTIONAL_ACK.md) |
+| Toledo Guardian (SOAP) | API → Guardian | [toledo-integration.md](toledo-integration.md) |
+| Toledo (confirmação de pesagem) | Toledo → API | [toledo-weighing-confirmation.md](toledo-weighing-confirmation.md) |
+| Toledo Envia_Photo (imagens OCR) | API → Toledo | [toledo-weighing-confirmation-fluxo-interno.md](toledo-weighing-confirmation-fluxo-interno.md) |
+| Active Directory (LDAP) | API → AD | [CREDENTIALS_AD.md](CREDENTIALS_AD.md) |
 
 ---
 
-## APIs e Endpoints
+## Documentos
 
-Endpoints REST documentados.
-
-| Documento | Conteúdo |
-|-----------|----------|
-| [FILEMANAGER.md](FILEMANAGER.md) | POST e GET `api/filemanager/files`, body e query params, códigos de resposta |
-| [PRODUCTS_API.md](PRODUCTS_API.md) | POST/GET `api/v1/products`, GET por `masterDataId`, filtros e paginação |
-| [COUNTERPARTIES_API.md](COUNTERPARTIES_API.md) | POST/GET `api/counterparties` (cadastro, consulta por businessEntity+businessDocID, listagem paginada) |
-| [TICKETS_API.md](TICKETS_API.md) | POST `api/tickets`, fluxos (recepção, processamento, retorno, gateway) e queries úteis |
-| [toledo-weighing-confirmation.md](toledo-weighing-confirmation.md) | POST `/api/toledo/weighing-confirmation` — autenticação JWT, request (`plate`, `weight`, `ticket`) e códigos de resposta |
-
----
-
-## Modelos e Payloads
-
-Estruturas de request/response e exemplos de payloads.
+### APIs e fluxos
 
 | Documento | Conteúdo |
 |-----------|----------|
-| [FILEMANAGER.md](FILEMANAGER.md) | `UploadFileRequest`, `UploadFileResponse`, `GetFileResponse`, enum `FileType` |
-| [PRODUCTS_API.md](PRODUCTS_API.md) | Payload `commodity` (functionalDocID, commodityHeader, commodityData, packaging), `ProductResponse`, `PagedResultDto` |
-| [FUNCTIONAL_ACK.md](FUNCTIONAL_ACK.md) | Payload JSON do Functional ACK (functionalDocID, header com `ackBusinessApplication`, items) |
-| [toledo-weighing-confirmation.md](toledo-weighing-confirmation.md) | Request (`plate`, `weight`, `ticket`) e response de sucesso/erro da confirmação de pesagem |
+| [AUTH.md](AUTH.md) | Token JWT, refresh, scopes e policies |
+| [TICKETS_API.md](TICKETS_API.md) | Recepção de ticket (direto e via `FN_INTEGRA_TICKET_*`), versionamento, envio ao gateway e callback |
+| [COUNTERPARTIES_API.md](COUNTERPARTIES_API.md) | Cadastro, consulta e listagem de contrapartes |
+| [PRODUCTS_API.md](PRODUCTS_API.md) | Cadastro, consulta e listagem de produtos |
+| [FUNCTIONAL_ACK.md](FUNCTIONAL_ACK.md) | Envio do Functional ACK ao Chronos, retry e auditoria |
+| [toledo-integration.md](toledo-integration.md) | Endpoints Guardian: ticket, troca de fluxo, veículos, exportação, manutenção, liberação, display, cancela, etiqueta, sandbox |
+| [toledo-weighing-confirmation.md](toledo-weighing-confirmation.md) | Contrato da confirmação de pesagem para a Toledo |
+| [toledo-weighing-confirmation-fluxo-interno.md](toledo-weighing-confirmation-fluxo-interno.md) | O que a API grava em cada tabela ao receber a pesagem, cenários de falha e testes |
+| [FILEMANAGER.md](FILEMANAGER.md) | Upload e download de arquivos |
+| [CREDENTIALS_AD.md](CREDENTIALS_AD.md) | Credenciais do banco, criptografia e validação no AD (substitui o WsChronos) |
 
----
-
-## Integrações
-
-Integrações com sistemas externos e gateways.
-
-| Documento | Conteúdo |
-|-----------|----------|
-| [FUNCTIONAL_ACK.md](FUNCTIONAL_ACK.md) | Integração Chronos (gateway Functional ACK v3), configuração, headers HTTP, resiliência (retry, backoff), auditoria em `TB_FUNCTIONAL_ACK_LOG` |
-| [toledo-weighing-confirmation.md](toledo-weighing-confirmation.md) | Integração Toledo: envio de peso após pesagem na balança, autenticação Bearer, validações e observações para o integrador |
-
----
-
-## Observações Técnicas
-
-Configuração, deploy e observações finais.
+### Banco e infraestrutura
 
 | Documento | Conteúdo |
 |-----------|----------|
-| [GITHUB_PAGES_SETUP.md](GITHUB_PAGES_SETUP.md) | Configuração do GitHub Pages (Jekyll, índice, Wiki) |
-| [INFRA-HANDOFF.md](INFRA-HANDOFF.md) | Configuração da ApiGateway |
-| [database/SQLServer.Schema.md](database/SQLServer.Schema.md) | Observações finais: performance, integridade referencial, auditoria, resiliência (seção 6) |
-| [FILEMANAGER.md](FILEMANAGER.md) | Configuração `FileStorage:BaseStoragePath`, segurança (path/fileName, Base64, FileType), IIS |
+| [database/SQLServer.Schema.md](database/SQLServer.Schema.md) | Todas as tabelas, índices, functions usadas e tabelas legadas |
+| [PRODUCTION_DEPLOYMENT_CHECKLIST.md](PRODUCTION_DEPLOYMENT_CHECKLIST.md) | O que revisar no `appsettings.Production.json` e `web.config` para PRD |
+| [INFRA-HANDOFF.md](INFRA-HANDOFF.md) | Configuração do Chronos.ApiGateway |
+| [GITHUB_PAGES_SETUP.md](GITHUB_PAGES_SETUP.md) | Publicação desta documentação |
 
 ---
 
 ## Como contribuir
 
-Ao adicionar novas tabelas ou modificar o schema existente:
-
-1. Atualize os scripts SQL em `/scripts/sqlserver/`
-2. Atualize a documentação em [database/SQLServer.Schema.md](database/SQLServer.Schema.md)
-3. Mantenha os exemplos de queries atualizados
-
-Para outras alterações, edite o arquivo `.md` correspondente e preserve os links relativos desta página.
+1. Mudou um endpoint, um fluxo ou uma tabela no código? Atualize o `.md` correspondente neste repositório na mesma entrega.
+2. Novas tabelas: atualize o script em `scripts/sqlserver/` da aplicação e [database/SQLServer.Schema.md](database/SQLServer.Schema.md).
+3. **Não coloque segredos** (senhas, API keys, connection strings, IPs internos) nos documentos. Use placeholders como `<chave>`.
+4. Preserve os links relativos e o rodapé "Voltar à documentação".
 
 ---
 

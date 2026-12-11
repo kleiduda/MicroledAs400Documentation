@@ -1,116 +1,68 @@
-# Functional Acknowledgement (Chronos Integration) - Mecanismo Genérico
+# Functional Acknowledgement (Chronos)
 
-## Visão Geral
+## Visão geral
 
-O módulo de Functional Acknowledgement é um **mecanismo genérico e reutilizável** que envia confirmações de processamento para o gateway Chronos após operações em qualquer fluxo (Produtos, Contrapartes, Tickets, etc.).
+O Functional ACK é a confirmação que a API envia ao gateway Chronos depois de processar um cadastro recebido. É um mecanismo genérico, independente do domínio, usado hoje por:
 
-### Arquitetura Genérica
+| Fluxo | Serviço | `Source` | Envia ACK? |
+|-------|---------|----------|------------|
+| Produtos | `ProductService` | `Product` | Sim |
+| Contrapartes | `CounterpartyService` | `Counterparty` | Sim |
+| Tickets | `TicketService` | — | **Não**. No fluxo de tickets o Chronos é quem envia o ACK para a API (`POST api/tickets/callback`, ver [TICKETS_API.md](TICKETS_API.md)) |
 
-O sistema foi projetado para ser **independente do domínio**:
+### Componentes
 
-- **`FunctionalAckContext`**: Contexto genérico extraído do request original
-- **`FunctionalAckResult`**: Resultado genérico do processamento (sucesso, validação, erro técnico)
-- **`IFunctionalAckBuilderGeneric`**: Builder genérico que monta o payload
-- **`IFunctionalAckDispatcher`**: Dispatcher genérico que coordena envio e auditoria
+| Componente | Responsabilidade |
+|------------|------------------|
+| `FunctionalAckContext` | Dados do request original (`BusinessEntity`, `BusinessDocID`, `OriginalBusinessDocID`, `BusinessAppID`, `UserID`, `FunctionalAckIsRequired`, `Operation`, `Source`) |
+| `FunctionalAckResult` | Resultado do processamento (`Success`, `StatusCode`, `Message`, detalhes de validação ou exceção) |
+| `IFunctionalAckBuilderGeneric` | Monta o payload a partir de contexto + resultado |
+| `IFunctionalAckDispatcher` | Grava o log, envia e atualiza o log |
+| `FunctionalAckHttpClient` | POST com retry (Polly) e header `x-Gateway-APIKey` |
 
-### Uso em Qualquer Fluxo
+---
 
-```csharp
-// 1. Criar contexto do request original
-var context = new FunctionalAckContext
-{
-    BusinessEntity = functionalDocId.BusinessEntity,
-    BusinessDocID = functionalDocId.BusinessDocID,
-    OriginalBusinessDocID = functionalDocId.OriginalBusinessDocID,
-    BusinessAppID = functionalDocId.BusinessAppID,
-    UserID = functionalDocId.UserID,
-    FunctionalAckIsRequired = request.FunctionalAckIsRequired,
-    Operation = "CREATE", // ou "UPDATE", "DELETE", "PROCESS"
-    Source = "Product", // ou "Counterparty", "ShipmentTicket", etc.
-    OccurredAt = DateTime.UtcNow
-};
+## Fluxo
 
-// 2. Executar lógica principal
-try
-{
-    await _repository.SaveAsync(...);
-    
-    // 3. Gerar resultado de sucesso
-    var result = new FunctionalAckResult
-    {
-        Success = true,
-        StatusCode = "201",
-        Message = "Produto inserido com sucesso"
-    };
-    
-    // 4. Disparar ACK (assíncrono, não bloqueia)
-    _ = Task.Run(async () =>
-    {
-        await _ackDispatcher.DispatchAsync(context, result, cancellationToken);
-    });
-}
-catch (ValidationException ex)
-{
-    // ACK de erro de validação
-    var result = new FunctionalAckResult
-    {
-        Success = false,
-        StatusCode = "400",
-        Message = "Validation failed",
-        Details = validationErrors
-    };
-    await _ackDispatcher.DispatchAsync(context, result, cancellationToken);
-}
-catch (Exception ex)
-{
-    // ACK de erro técnico
-    var result = new FunctionalAckResult
-    {
-        Success = false,
-        StatusCode = "500",
-        Message = "Erro interno",
-        ExceptionType = ex.GetType().Name,
-        ExceptionMessage = ex.Message
-    };
-    await _ackDispatcher.DispatchAsync(context, result, cancellationToken);
-}
+```mermaid
+sequenceDiagram
+    participant S as ProductService / CounterpartyService
+    participant D as FunctionalAckDispatcher
+    participant DB as TB_FUNCTIONAL_ACK_LOG
+    participant GW as Gateway Chronos (FunctionalAck v3)
+
+    S->>S: grava o cadastro
+    S-)D: Task.Run(DispatchAsync) — não bloqueia a resposta
+    alt functionalAckIsRequired = false
+        D-->>S: não envia nada
+    else
+        D->>D: monta payload (ackBusinessApplication = "CRN")
+        D->>DB: INSERT (Status = Pending)
+        D->>GW: POST (até 3 retries: 2s, 4s, 8s)
+        D->>DB: UPDATE Status = Sent ou Failed, HttpStatusCode, ErrorMessage
+    end
 ```
 
-## Configuração Obrigatória
+1. O serviço grava o cadastro e dispara o ACK em `Task.Run` (fire-and-forget). Falha no ACK nunca muda a resposta HTTP do cadastro.
+2. Se `functionalAckIsRequired` do request for `false`, nada é enviado nem gravado.
+3. O dispatcher grava o log em `TB_FUNCTIONAL_ACK_LOG` com `Status = Pending`. Se o INSERT do log falhar, o envio continua mesmo assim.
+4. Envia ao gateway e atualiza o log com o resultado.
 
-### Variáveis de Ambiente / App Configuration
+### Status enviados
 
-```json
-{
-  "CHRONOS_GATEWAY_APIKEY": "<api-key>",
-  "CHRONOS_ACK_BUSINESS_APPLICATION": "CRN",
-  "ExternalServices:FunctionalAck:BaseUrl": "https://di-api-gw-int.ldc.com/gateway/FunctionalAck/3",
-  "ExternalServices:FunctionalAck:TimeoutSeconds": 30
-}
-```
+| Situação | `StatusCode` |
+|----------|--------------|
+| Registro novo | `201` |
+| Registro atualizado | `200` |
+| Erro de validação (produtos) | `400` |
+| Exceção | `500` |
 
-### Validação Fail-Fast
+---
 
-O serviço **falha ao iniciar** se:
-- `CHRONOS_GATEWAY_APIKEY` não estiver configurado
-- `CHRONOS_ACK_BUSINESS_APPLICATION` estiver configurado com valor diferente de `"CRN"`
+## Payload
 
-## Comportamento
+`functionalAck.header[].ackBusinessApplication` é **sempre `"CRN"`**, independentemente de `targetApplications` ou `businessAppID` do request original. Se o request tiver vários `targetApplications`, o ACK terá um header por aplicação, todos com `"CRN"`.
 
-### Header HTTP Obrigatório
-
-Toda requisição HTTP para o gateway **sempre** inclui:
-- `x-Gateway-APIKey`: valor de `CHRONOS_GATEWAY_APIKEY`
-- `Content-Type`: `application/json`
-
-### Payload JSON
-
-O campo `functionalAck.header.ackBusinessApplication` **sempre** é `"CRN"`, independentemente de:
-- `targetApplications` do request original
-- `businessAppID` do request
-- Qualquer outro campo do request
-
-**Exemplo de payload:**
 ```json
 {
   "functionalAck": {
@@ -130,61 +82,77 @@ O campo `functionalAck.header.ackBusinessApplication` **sempre** é `"CRN"`, ind
         "status": "201"
       }
     ],
-    "items": [...]
+    "items": [ ... ]
   }
 }
 ```
 
-### Múltiplos Headers
+---
 
-Se o request original tiver múltiplos `targetApplications`, o ACK terá múltiplos headers, mas **todos** terão `ackBusinessApplication = "CRN"`.
+## Envio HTTP
 
-## Resiliência
+| Item | Valor |
+|------|-------|
+| URL | `ExternalServices:FunctionalAck:BaseUrl` + `ExternalServices:FunctionalAck:Path` |
+| Headers | `x-Gateway-APIKey`, `Content-Type: application/json`, `Accept: application/json` |
+| Timeout | `ExternalServices:FunctionalAck:TimeoutSeconds` (padrão 30) |
+| Retry | 3 tentativas com backoff exponencial (2s, 4s, 8s) em 5xx, timeout e `HttpRequestException` |
 
-- **Retry**: 3 tentativas com backoff exponencial (2s, 4s, 8s)
-- **Retry em**: 5xx, timeout, `HttpRequestException`
-- **Não bloqueia**: Falhas no envio do ACK não afetam o endpoint principal (fire-and-forget)
+A API key vem de `CHRONOS_GATEWAY_APIKEY` ou, se ausente, de `ExternalServices:FunctionalAck:ApiKey`.
 
-## Logs Estruturados
+### Validação na inicialização (fail-fast)
 
-### Sucesso
+A API **não sobe** se:
+
+- nenhuma das duas chaves de API key estiver configurada;
+- `CHRONOS_ACK_BUSINESS_APPLICATION` (ou `ExternalServices:FunctionalAck:AckBusinessApplication`) estiver configurado com valor diferente de `CRN`.
+
+> A mensagem de erro dessa validação, em `Program.cs`, imprime o valor esperado da API key. Isso expõe a chave em log de inicialização e deveria ser removido do código.
+
+---
+
+## Auditoria: TB_FUNCTIONAL_ACK_LOG
+
+Cada envio gera uma linha:
+
+| Coluna | Conteúdo |
+|--------|----------|
+| `BusinessEntity`, `BusinessDocID` | Documento confirmado |
+| `Source` / `Operation` | `Product` ou `Counterparty` / `CREATE` ou `UPDATE` |
+| `StatusCode` | Status enviado no ACK (`200`, `201`, `400`, `500`) |
+| `AckUrl` | URL chamada |
+| `PayloadJson` | Payload enviado |
+| `Status` | `Pending` → `Sent` ou `Failed` |
+| `HttpStatusCode`, `ErrorMessage` | Resultado HTTP |
+
+```sql
+SELECT TOP 50 Id, Source, Operation, BusinessDocID, StatusCode, Status, HttpStatusCode, ErrorMessage, CreatedAt
+FROM TB_FUNCTIONAL_ACK_LOG
+ORDER BY CreatedAt DESC;
+
+-- Envios que falharam
+SELECT * FROM TB_FUNCTIONAL_ACK_LOG WHERE Status = 'Failed' ORDER BY CreatedAt DESC;
 ```
-ChronosFunctionalAckSend | Success | BusinessDocID: {BusinessDocID}, HttpStatusCode: {HttpStatusCode}
-```
 
-### Envio
-```
-ChronosFunctionalAckSend | BusinessDocID: {BusinessDocID}, BusinessEntity: {BusinessEntity}, 
-AckBusinessApplication: {AckBusinessApplication}, HasApiKeyHeader: {HasApiKeyHeader}, 
-Endpoint: {Endpoint}
-```
+---
 
-### Falha
-```
-ChronosFunctionalAckSend | Failed | BusinessDocID: {BusinessDocID}, Endpoint: {Endpoint}, 
-HttpStatusCode: {HttpStatusCode}, Error: {Error}
-```
+## Outbox (legado)
 
-## Auditoria
+Existe também a tabela `TB_FUNCTIONAL_ACK_OUTBOX` e o `FunctionalAckOutboxWorker`, de um desenho anterior com envio por fila.
 
-Todos os envios são registrados em `TB_FUNCTIONAL_ACK_LOG`:
-- Status: `Pending`, `Sent`, `Failed`
-- `HttpStatusCode`, `ErrorMessage` (quando falha)
-- `PayloadJson` (opcional, para debug)
+- O worker está **desligado** (`AddHostedService` comentado em `Program.cs`) e nenhum fluxo atual enfileira mensagens.
+- Continua disponível apenas a consulta administrativa:
+
+`GET api/functional-ack/outbox?status=Pending&top=50` — policy `AdminOnly`, `top` limitado a 100. Retorna `Id`, `BusinessDocId`, `Status`, `AttemptCount`, `CreatedAt`, `LastAttemptAt`, `SentAt`.
+
+---
 
 ## Testes
 
-- **Unit Tests**:
-  - `FunctionalAckBuilderTests` - valida que `ackBusinessApplication` sempre é "CRN"
-  - `FunctionalAckBuilderGenericTests` - valida builder genérico (context + result → payload)
-  - `FunctionalAckDispatcherTests` - valida dispatcher genérico (envio e auditoria)
-- **Integration Tests**: `FunctionalAckHttpClientTests` - valida header `x-Gateway-APIKey` e payload
-
-## Fluxos Atualizados
-
-- ✅ **ProductService**: Usa `IFunctionalAckDispatcher` genérico
-- ✅ **CounterpartyService**: Usa `IFunctionalAckDispatcher` genérico
-- 🔄 **TicketService**: Pode ser atualizado para usar o dispatcher genérico (opcional)
+- `FunctionalAckBuilderTests`: `ackBusinessApplication` sempre `"CRN"`.
+- `FunctionalAckBuilderGenericTests`: contexto + resultado → payload.
+- `FunctionalAckDispatcherTests`: envio e auditoria.
+- `FunctionalAckHttpClientTests` (integração): header `x-Gateway-APIKey` e payload.
 
 ---
 

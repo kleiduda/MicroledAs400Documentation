@@ -4,40 +4,42 @@
 
 site_name: Microled.As400 – Documentação Técnica
 site_description: Documentação técnica da API e dos fluxos Microled.As400
-site_url: https://seu-usuario.github.io/MicroledAs400Documentation/
 
 docs_dir: docs
 strict: true
 
+theme:
+  name: material
+  language: pt-BR
+
+markdown_extensions:
+  - tables
+  - admonition
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+
 nav:
   - Início: index.md
   - Visão Geral: README.md
-  - Arquitetura:
+  - Autenticação: AUTH.md
+  - Chronos:
+    - Tickets: TICKETS_API.md
+    - Contrapartes: COUNTERPARTIES_API.md
+    - Produtos: PRODUCTS_API.md
+    - Functional ACK: FUNCTIONAL_ACK.md
+  - Toledo:
+    - Integração Guardian: toledo-integration.md
+    - Confirmação de Pesagem (contrato): toledo-weighing-confirmation.md
+    - Confirmação de Pesagem (fluxo interno): toledo-weighing-confirmation-fluxo-interno.md
+  - Outros serviços:
+    - FileManager: FILEMANAGER.md
+    - Credenciais e AD: CREDENTIALS_AD.md
+  - Banco de Dados:
     - Schema SQL Server: database/SQLServer.Schema.md
-    - Functional Acknowledgement: FUNCTIONAL_ACK.md
-  - Fluxos:
-    - FileManager: FILEMANAGER.md
-    - Counterparties API: COUNTERPARTIES_API.md
-    - Tickets API: TICKETS_API.md
-    - Toledo – Confirmação de Pesagem: toledo-weighing-confirmation.md
-    - Schema (fluxos): database/SQLServer.Schema.md
-    - Functional ACK: FUNCTIONAL_ACK.md
-  - APIs e Endpoints:
-    - FileManager: FILEMANAGER.md
-    - Products API: PRODUCTS_API.md
-    - Counterparties API: COUNTERPARTIES_API.md
-    - Tickets API: TICKETS_API.md
-    - Toledo – Confirmação de Pesagem: toledo-weighing-confirmation.md
-  - Modelos e Payloads:
-    - FileManager: FILEMANAGER.md
-    - Products API: PRODUCTS_API.md
-    - Functional ACK: FUNCTIONAL_ACK.md
-    - Toledo – Confirmação de Pesagem: toledo-weighing-confirmation.md
-  - Integrações:
-    - Functional ACK (Chronos): FUNCTIONAL_ACK.md
-    - Toledo (Pesagem): toledo-weighing-confirmation.md
-  - Observações Técnicas:
+  - Infraestrutura:
+    - Checklist de Produção: PRODUCTION_DEPLOYMENT_CHECKLIST.md
+    - Chronos.ApiGateway: INFRA-HANDOFF.md
     - GitHub Pages: GITHUB_PAGES_SETUP.md
-    - Configuração da ApiGateway: INFRA-HANDOFF.md
-    - Schema: database/SQLServer.Schema.md
-    - FileManager: FILEMANAGER.md

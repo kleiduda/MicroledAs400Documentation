@@ -5,25 +5,36 @@ title: Documentação Técnica – Microled.As400
 
 # Documentação Técnica – Microled.As400
 
-Bem-vindo à documentação técnica do projeto **Microled.As400**. 
+Documentação técnica da **Microled.As400.Api**: Web API .NET que integra o REDEXV2 (SQL Server) com o gateway **Chronos** (cadastros, tickets e Functional ACK) e com a balança **Toledo Guardian** (tickets, veículos, pesagem e OCR).
 
-## Propósito da documentação
+Este repositório é a **fonte única** da documentação do projeto.
 
-- Centralizar a documentação técnica da API e dos fluxos do sistema
-- Facilitar a consulta por desenvolvedores e integradores
-- Manter uma única fonte de verdade (arquivos `.md`) sem duplicar conteúdo
+## Mapa da API
 
-## Navegação Principal
+| Área | Rotas | Documento |
+|------|-------|-----------|
+| Autenticação | `api/auth/*` | [AUTH.md](AUTH.md) |
+| Tickets (Chronos) | `api/tickets/*` | [TICKETS_API.md](TICKETS_API.md) |
+| Contrapartes | `api/counterparties/*` | [COUNTERPARTIES_API.md](COUNTERPARTIES_API.md) |
+| Produtos | `api/v1/products/*` | [PRODUCTS_API.md](PRODUCTS_API.md) |
+| Functional ACK | envio ao Chronos, `api/functional-ack/outbox` | [FUNCTIONAL_ACK.md](FUNCTIONAL_ACK.md) |
+| Toledo Guardian | `api/toledo/*` | [toledo-integration.md](toledo-integration.md) |
+| Confirmação de pesagem (Toledo → API) | `api/toledo/weighing-confirmation[/v2]` | [Contrato](toledo-weighing-confirmation.md) · [Fluxo interno](toledo-weighing-confirmation-fluxo-interno.md) |
+| Arquivos | `api/filemanager/files` | [FILEMANAGER.md](FILEMANAGER.md) |
+| Credenciais e AD | `api/credentials/*`, `api/active-directory/validate` | [CREDENTIALS_AD.md](CREDENTIALS_AD.md) |
+| Saúde | `GET /health` | — |
 
-- [FileManager – Fluxo e API](FILEMANAGER.md)
-- [Products API (Commodity)](PRODUCTS_API.md)
-- [Counterparties API (Contrapartes)](COUNTERPARTIES_API.md)
-- [Tickets API (ShipmentTicket)](TICKETS_API.md)
-- [Toledo – Confirmação de Pesagem](toledo-weighing-confirmation.md)
-- [Functional Acknowledgement (Chronos)](FUNCTIONAL_ACK.md)
-- [Configuração da ApiGateway](INFRA-HANDOFF.md)
+## Banco e infraestrutura
+
 - [Schema SQL Server](database/SQLServer.Schema.md)
+- [Checklist de produção](PRODUCTION_DEPLOYMENT_CHECKLIST.md)
+- [Chronos.ApiGateway](INFRA-HANDOFF.md)
+- [Publicação no GitHub Pages](GITHUB_PAGES_SETUP.md)
+
+## Exemplos de payload
+
+A pasta `json-data/` traz payloads reais de produto (`Commodity.Json`) e de contrapartes (clientes, fornecedores e transportadoras).
 
 ---
 
-*Todo o conteúdo desta documentação provém dos arquivos Markdown existentes no repositório.*
+*Última revisão contra o código: dezembro de 2026 (branch `develop`, commit `f3ad02b`).*

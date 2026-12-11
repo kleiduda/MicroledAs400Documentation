@@ -2,10 +2,11 @@
 
 ## Visão geral
 
-O **FileManager** permite upload e download de arquivos via API. Os arquivos são enviados em Base64, armazenados em disco em um caminho configurável (`FileStorage:BaseStoragePath`) e, quando há repositório configurado, registrados na tabela de arquivos (metadados, SHA256, path).
+O **FileManager** permite upload e download de arquivos via API. Os arquivos são enviados em Base64, armazenados em disco em um caminho configurável (`FileStorage:BaseStoragePath`) e registrados na tabela `TB_FILES` (metadados, SHA256, path).
 
 - **Rota base**: `api/filemanager/files`
-- **Autenticação**: JWT (`[Authorize]`)
+- **Autenticação**: JWT (`[Authorize]`, qualquer token válido)
+- **Uso interno**: a confirmação de pesagem da Toledo usa o mesmo serviço (em processo, sem HTTP) para gravar as imagens OCR em `UPLOADS/TOLEDO_OCR/TCK_{ticket}`. Ver [toledo-weighing-confirmation-fluxo-interno.md](toledo-weighing-confirmation-fluxo-interno.md).
 
 ---
 
@@ -65,7 +66,7 @@ O **FileManager** permite upload e download de arquivos via API. Os arquivos sã
 ```json
 {
   "base64Content": "SGVsbG8gV29ybGQ=",
-  "fileName": "exemplo.txt",
+  "fileName": "exemplo.pdf",
   "path": "fevereiro",
   "fileType": 1,
   "overwrite": false
